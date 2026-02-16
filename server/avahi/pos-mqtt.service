@@ -1,0 +1,34 @@
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+
+<!--
+  Avahi mDNS service definition for POS MQTT Broker.
+
+  This file advertises the MQTT broker on the local network as:
+    Service type:  _mqtt._tcp
+    Service name:  pos-broker-store1
+    Port:          8883 (TLS)
+
+  Android devices running NsdManager.discoverServices("_mqtt._tcp.")
+  will automatically discover this broker.
+
+  Place this file in /etc/avahi/services/ on the broker host.
+  Avahi will pick it up and start advertising immediately.
+
+  Customize:
+    - Change <name> to match your store identifier
+    - Change <port> if using a different port
+    - Add <txt-record> for metadata (store ID, firmware version, etc.)
+-->
+
+<service-group>
+  <name replace-wildcards="yes">pos-broker-store1</name>
+
+  <service>
+    <type>_mqtt._tcp</type>
+    <port>8883</port>
+    <txt-record>store=store1</txt-record>
+    <txt-record>tls=true</txt-record>
+    <txt-record>version=1.0</txt-record>
+  </service>
+</service-group>

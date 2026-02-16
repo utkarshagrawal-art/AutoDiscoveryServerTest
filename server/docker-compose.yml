@@ -1,0 +1,61 @@
+# =============================================================================
+# Docker Compose — POS MQTT Broker Stack
+# =============================================================================
+#
+# Services:
+#   1. mosquitto   — MQTT broker with TLS, ACLs, persistent sessions
+#   2. avahi       — mDNS advertisement so Android devices discover the broker
+#
+# Usage:
+#   1. Generate certificates:  cd server && ./generate_certs.sh
+#   2. Create passwords:       docker exec -it pos-mosquitto mosquitto_passwd -c /mosquitto/config/passwd pos-admin
+#   3. Start:                  docker compose up -d
+#   4. View logs:              docker compose logs -f mosquitto
+#   5. Stop:                   docker compose down
+#
+# The broker listens on:
+#   - Port 1883  — Plain MQTT (LAN dev only, remove in production)
+#   - Port 8883  — MQTT over TLS
+#   - Port 8084  — MQTT over WebSocket + TLS (WAN fallback)
+# =============================================================================
+
+version: "3.8"
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: pos-mosquitto
+    restart: unless-stopped
+    ports:
+      - "1883:1883"   # Plain MQTT (remove in production)
+      - "8883:8883"   # MQTT over TLS
+      - "8084:8084"   # WebSocket over TLS
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mosquitto/acl.conf:/mosquitto/config/acl.conf:ro
+      - ./mosquitto/passwd:/mosquitto/config/passwd
+      - ./certs:/mosquitto/certs:ro
+      - mosquitto_data:/mosquitto/data
+      - mosquitto_log:/mosquitto/log
+    networks:
+      - pos-network
+
+  # mDNS advertisement using Avahi
+  # This makes the broker discoverable by Android NsdManager
+  avahi:
+    image: flungo/avahi
+    container_name: pos-avahi
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./avahi/pos-mqtt.service:/etc/avahi/services/pos-mqtt.service:ro
+    depends_on:
+      - mosquitto
+
+volumes:
+  mosquitto_data:
+  mosquitto_log:
+
+networks:
+  pos-network:
+    driver: bridge
