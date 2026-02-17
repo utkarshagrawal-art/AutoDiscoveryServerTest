@@ -65,6 +65,7 @@ class PosMqttClient(
     /**
      * Connects to the given broker. Destroys any existing client first
      * to ensure a clean state.
+     * to ensure a clean state.
      *
      * @throws Exception if connection fails (timeout, auth rejected, TLS error).
      */
@@ -73,7 +74,7 @@ class PosMqttClient(
         destroyInternal()
 
         val serverUri = buildServerUri(brokerInfo)
-        Log.i(TAG, "Connecting to $serverUri (TLS=${brokerInfo.useTls}, WS=${brokerInfo.useWebSocket})")
+        Log.i(TAG, "Connecting to $serverUri (TLS=${brokerInfo.useTls}, WS=${brokerInfo.useWebSocket}1, Host=${brokerInfo.host}), Port=${brokerInfo}, ")
 
         val persistenceDir = context.getDir("mqtt_persistence", Context.MODE_PRIVATE)
         val persistence = MqttDefaultFilePersistence(persistenceDir.absolutePath)
@@ -222,6 +223,7 @@ class PosMqttClient(
             connectionTimeout = config.connectionTimeout
             maxInflight = config.maxInflight
             isAutomaticReconnect = config.autoReconnect
+            Log.d(TAG, "Building connect options: autoReconnect=${config.autoReconnect}, cleanSession=$isCleanSession")
 
             // MQTT Last Will — other devices know when this one drops
             setWill(

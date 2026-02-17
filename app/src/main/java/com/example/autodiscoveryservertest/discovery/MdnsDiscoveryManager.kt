@@ -23,6 +23,8 @@ import kotlinx.coroutines.flow.asStateFlow
  *   1. Call [registerService] to advertise the embedded broker.
  *   2. Call [unregisterService] on shutdown.
  */
+
+
 class MdnsDiscoveryManager(private val context: Context) {
 
     companion object {
@@ -31,8 +33,7 @@ class MdnsDiscoveryManager(private val context: Context) {
         private const val POS_SERVICE_PREFIX = "pos-broker"
     }
 
-    private val nsdManager: NsdManager =
-        context.getSystemService(Context.NSD_SERVICE) as NsdManager
+    private val nsdManager: NsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
 
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
@@ -167,10 +168,14 @@ class MdnsDiscoveryManager(private val context: Context) {
 
     /**
      * Advertises an MQTT broker on this device via mDNS.
+     * Uses a unique name per device (pos-broker-{storeName}-{deviceId}) so that
+     * multiple servers on the same network do not conflict; clients discover all
+     * and connect to the first one resolved.
+     *
      * Safe to call multiple times — subsequent calls are no-ops if already registered
      * or if an unregister is in progress.
      */
-    fun registerService(port: Int, storeName: String = "store1") {
+    fun registerService(port: Int, storeName: String = "store1", deviceId: String? = null) {
         if (_isRegistered.value) {
             Log.d(TAG, "Service already registered; skipping")
             return
@@ -181,8 +186,12 @@ class MdnsDiscoveryManager(private val context: Context) {
             return
         }
 
+        // Unique name per device so 2+ servers on same network both advertise without conflict
+        val suffix = deviceId?.take(12)?.replace(Regex("[^a-zA-Z0-9-]"), "") ?: "main"
+        val serviceName = "$POS_SERVICE_PREFIX-$storeName-$suffix"
+
         val serviceInfo = NsdServiceInfo().apply {
-            serviceName = "$POS_SERVICE_PREFIX-$storeName"
+            this.serviceName = serviceName
             serviceType = SERVICE_TYPE
             setPort(port)
         }

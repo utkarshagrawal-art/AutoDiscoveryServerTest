@@ -73,6 +73,8 @@ class SyncEngine(
         private const val PURGE_INTERVAL_MS = 6 * 60 * 60 * 1000L
         private const val NETWORK_DEBOUNCE_MS = 1_500L
         private const val MDNS_SETTLE_DELAY_MS = 2_000L
+        /** When client is on LAN but not connected, retry discovery this often (e.g. server came online later). */
+        private const val LAN_DISCOVERY_RETRY_INTERVAL_MS = 20_000L
     }
 
     // ── Dependencies ────────────────────────────────────────────────────
@@ -108,10 +110,15 @@ class SyncEngine(
     private var purgeJob: Job? = null
     private var cloudFallbackJob: Job? = null
     private var reconnectJob: Job? = null
+    /** Client only: periodically retry LAN discovery when server was absent at startup. */
+    private var lanDiscoveryRetryJob: Job? = null
 
     // Prevents overlapping connect attempts
     @Volatile
     private var connectInProgress = false
+
+    /** Last broker we successfully connected to; used for UI (LAN vs Cloud) after reconnect. */
+    private var lastConnectedBroker: BrokerInfo? = null
 
     // ── Lifecycle ───────────────────────────────────────────────────────
 
@@ -137,6 +144,7 @@ class SyncEngine(
         networkObserverJob?.cancel()
         discoveryObserverJob?.cancel()
         reconnectJob?.cancel()
+        lanDiscoveryRetryJob?.cancel()
 
         outboxProcessor.stopProcessing()
         mqttClient.destroy()
@@ -168,10 +176,11 @@ class SyncEngine(
 
             _state.value = SyncState.BrokerRunning(EmbeddedBrokerManager.BROKER_PORT)
 
-            // Advertise via mDNS so clients can find us
+            // Advertise via mDNS so clients can find us (unique name per device when 2+ servers)
             discoveryManager.registerService(
                 port = EmbeddedBrokerManager.BROKER_PORT,
-                storeName = config.storeId
+                storeName = config.storeId,
+                deviceId = config.deviceId
             )
 
             // Monitor network for mDNS re-advertisement
@@ -201,25 +210,46 @@ class SyncEngine(
     private fun observeNetworkForServer() {
         networkObserverJob = scope.launch {
             var wasWifiAvailable = networkMonitor.networkState.value.isWifi
+            var wasConnected = networkMonitor.networkState.value.isConnected
 
             networkMonitor.networkState
                 .debounce(NETWORK_DEBOUNCE_MS)
-                .distinctUntilChanged { old, new -> old.isWifi == new.isWifi }
+                .distinctUntilChanged()
                 .collectLatest { networkState ->
-                    Log.d(TAG, "[SERVER] Network state (debounced): wifi=${networkState.isWifi}, wasWifi=$wasWifiAvailable")
+                    Log.d(TAG, "[SERVER] Network state (debounced): wifi=${networkState.isWifi}, connected=${networkState.isConnected}, wasWifi=$wasWifiAvailable, wasConnected=$wasConnected")
 
                     val isWifiNow = networkState.isWifi
-                    if (isWifiNow && !wasWifiAvailable) {
-                        // Wi-Fi just came back — wait for NSD to settle, then re-advertise
-                        Log.i(TAG, "[SERVER] Wi-Fi returned; re-advertising mDNS after settle delay")
+                    val isConnectedNow = networkState.isConnected
+                    
+                    // Detect network changes: Wi-Fi state changed OR connection state changed
+                    val wifiChanged = isWifiNow != wasWifiAvailable
+                    val connectionChanged = isConnectedNow != wasConnected
+                    val networkSwitched = wifiChanged || (connectionChanged && isWifiNow && wasWifiAvailable)
+
+                    if (networkSwitched && isWifiNow) {
+                        // Wi-Fi network changed or came back — always re-register mDNS (handles network switches)
+                        Log.i(TAG, "[SERVER] Wi-Fi network changed/returned; re-registering mDNS")
+                        // Unregister first to clear stale state
+                        discoveryManager.unregisterService()
                         delay(MDNS_SETTLE_DELAY_MS)
                         retryRegisterService()
+                        // After mDNS is registered, if MQTT client is still connected, restore Connected state
+                        if (mqttClient.isConnected() && lastConnectedBroker != null) {
+                            _state.value = SyncState.Connected(lastConnectedBroker!!)
+                        }
                     } else if (!isWifiNow && wasWifiAvailable) {
                         // Wi-Fi lost — unregister so we can re-register cleanly later
                         Log.i(TAG, "[SERVER] Wi-Fi lost; unregistering mDNS")
                         discoveryManager.unregisterService()
+                        // Update state to reflect that clients can't discover/connect
+                        val currentState = _state.value
+                        if (currentState is SyncState.Connected || currentState is SyncState.Syncing || currentState is SyncState.BrokerRunning) {
+                            _state.value = SyncState.BrokerRunningNoWifi(EmbeddedBrokerManager.BROKER_PORT)
+                        }
                     }
+                    
                     wasWifiAvailable = isWifiNow
+                    wasConnected = isConnectedNow
                 }
         }
     }
@@ -227,12 +257,15 @@ class SyncEngine(
     /**
      * Retries mDNS registration with backoff, handling the case where
      * a previous unregister hasn't completed yet.
+     * 
+     * After successful registration, updates state to Connected if MQTT client is still connected.
      */
     private suspend fun retryRegisterService(maxRetries: Int = 3) {
         for (attempt in 1..maxRetries) {
             discoveryManager.registerService(
                 port = EmbeddedBrokerManager.BROKER_PORT,
-                storeName = config.storeId
+                storeName = config.storeId,
+                deviceId = config.deviceId
             )
 
             // Wait and check if registration succeeded
@@ -240,6 +273,13 @@ class SyncEngine(
 
             if (discoveryManager.isRegistered.value) {
                 Log.i(TAG, "[SERVER] mDNS re-registration succeeded on attempt $attempt")
+                // If MQTT client is still connected, restore Connected state
+                if (mqttClient.isConnected() && lastConnectedBroker != null) {
+                    _state.value = SyncState.Connected(lastConnectedBroker!!)
+                } else {
+                    // Broker is running and advertised, but own client not connected yet
+                    _state.value = SyncState.BrokerRunning(EmbeddedBrokerManager.BROKER_PORT)
+                }
                 return
             }
 
@@ -256,6 +296,7 @@ class SyncEngine(
     private fun startAsClient() {
         networkMonitor.startMonitoring()
         observeNetworkForClient()
+        startLanDiscoveryRetryLoop()
     }
 
     /**
@@ -287,18 +328,24 @@ class SyncEngine(
             }
             networkState.canReachLan -> {
                 cancelCloudFallback()
-                // If already connected, verify the connection is still alive
+                // When Wi-Fi becomes available (including network switches), always force reconnection
+                // because the old connection might be to a different network's broker IP
                 if (isActivelyConnected()) {
-                    Log.d(TAG, "[CLIENT] Already connected; verifying with ping")
-                    if (mqttClient.isConnected()) {
-                        return
-                    }
-                    Log.w(TAG, "[CLIENT] Connection stale; reconnecting")
+                    Log.i(TAG, "[CLIENT] Network changed; disconnecting old connection and rediscovering")
+                    // Force disconnect to clear stale connection
+                    mqttClient.destroy()
+                    connectInProgress = false
+                    discoveryManager.resetBrokerFound()
                 }
                 startLanDiscovery()
             }
             networkState.canReachCloud -> {
-                if (isActivelyConnected()) return
+                if (isActivelyConnected()) {
+                    // Even if connected, network might have changed - force reconnect
+                    Log.i(TAG, "[CLIENT] Network changed; reconnecting to cloud")
+                    mqttClient.destroy()
+                    connectInProgress = false
+                }
                 tryCloudFallback()
             }
         }
@@ -314,6 +361,29 @@ class SyncEngine(
     private fun isConnecting(): Boolean {
         val s = _state.value
         return s is SyncState.Connecting || s is SyncState.Discovering || connectInProgress
+    }
+
+    /**
+     * Client only: periodically retry LAN discovery when we're on Wi-Fi but not connected.
+     * Handles the case where the client is installed/first run while the server is offline;
+     * when the server comes back online later, we will discover it within one retry interval.
+     */
+    private fun startLanDiscoveryRetryLoop() {
+        if (deviceRole != DeviceRole.CLIENT) return
+
+        lanDiscoveryRetryJob?.cancel()
+        lanDiscoveryRetryJob = scope.launch {
+            while (true) {
+                delay(LAN_DISCOVERY_RETRY_INTERVAL_MS)
+                val network = networkMonitor.networkState.value
+                val state = _state.value
+                // Only retry when we have LAN but are not connected and not currently connecting
+                if (network.canReachLan && !isActivelyConnected() && !isConnecting()) {
+                    Log.i(TAG, "[CLIENT] LAN discovery retry (server may have come online)")
+                    startLanDiscovery()
+                }
+            }
+        }
     }
 
     // ── LAN Discovery (Client only) ─────────────────────────────────────
@@ -340,7 +410,13 @@ class SyncEngine(
         discoveryObserverJob = scope.launch {
             discoveryManager.brokerFound.collect { broker ->
                 if (broker != null) {
-                    Log.i(TAG, "Broker discovered: ${broker.host}:${broker.port}")
+                    // Only use the first broker we resolve; ignore later ones so we don't
+                    // flip between servers when 2+ are on the same network
+                    if (_state.value !is SyncState.Discovering) {
+                        Log.d(TAG, "Ignoring extra broker ${broker.host}:${broker.port} (already connecting/connected)")
+                        return@collect
+                    }
+                    Log.i(TAG, "Broker discovered: ${broker.host}:${broker.port} (${broker.serviceName})")
                     discoveryManager.stopDiscovery()
                     connectToBroker(broker)
                 }
@@ -417,6 +493,7 @@ class SyncEngine(
                 mqttClient.connect(broker)
                 mqttClient.subscribe(topicManager.getSubscriptionTopics())
 
+                lastConnectedBroker = broker
                 _state.value = SyncState.Connected(broker)
 
                 outboxProcessor.startProcessing()
@@ -556,23 +633,63 @@ class SyncEngine(
             }
 
             override fun onReconnected() {
-                Log.i(TAG, "MQTT auto-reconnected; re-subscribing and resuming outbox")
+                // If autoReconnect is disabled, we should handle reconnection via scheduleReconnect() only.
+                // However, Paho may still call this in some edge cases (e.g., internal reconnect attempts).
+                // We handle it defensively but log a warning.
+                if (!config.autoReconnect) {
+                    Log.w(TAG, "onReconnected() called but autoReconnect=false; this shouldn't happen. Ignoring and letting scheduleReconnect() handle it.")
+                    // Don't try to re-subscribe here - let connectionLost -> scheduleReconnect() handle it properly
+                    return
+                }
+                
+                Log.i(TAG, "onReconnected() called; re-subscribing and resuming outbox")
                 connectInProgress = false
                 scope.launch {
+                    // Longer delay to let unstable connections settle and any late connectionLost events fire
+                    delay(500)
+                    
+                    // Check connection state multiple times with retries
+                    var retries = 3
+                    var connected = false
+                    while (retries > 0 && !connected) {
+                        if (mqttClient.isConnected()) {
+                            connected = true
+                            break
+                        }
+                        Log.d(TAG, "Connection check failed, retrying... ($retries left)")
+                        delay(200)
+                        retries--
+                    }
+                    
+                    if (!connected) {
+                        Log.w(TAG, "Client not connected after reconnect attempts; scheduling full reconnect")
+                        scheduleReconnect()
+                        return@launch
+                    }
+                    
+                    // Connection is stable, try to subscribe
                     try {
                         mqttClient.subscribe(topicManager.getSubscriptionTopics())
-                        _state.value = SyncState.Connected(
-                            BrokerInfo(
-                                host = "reconnected",
-                                port = 0,
-                                serviceName = "auto-reconnect",
-                                isLocal = deviceRole == DeviceRole.SERVER
-                            )
+                        // Double-check connection is still alive after subscribe
+                        if (!mqttClient.isConnected()) {
+                            Log.w(TAG, "Connection dropped during subscribe; scheduling reconnect")
+                            scheduleReconnect()
+                            return@launch
+                        }
+                        
+                        val broker = lastConnectedBroker ?: BrokerInfo(
+                            host = "reconnected",
+                            port = 0,
+                            serviceName = "auto-reconnect",
+                            isLocal = deviceRole == DeviceRole.SERVER
                         )
+                        _state.value = SyncState.Connected(broker)
                         outboxProcessor.startProcessing()
                         startHeartbeat()
+                        Log.i(TAG, "Re-subscribe and resume complete via ${if (broker.isLocal) "LAN" else "Cloud"}")
                     } catch (e: Exception) {
-                        Log.e(TAG, "Error re-subscribing after reconnect", e)
+                        Log.e(TAG, "Error re-subscribing after reconnect: ${e.message}", e)
+                        // Don't set Connected state if subscribe failed
                         scheduleReconnect()
                     }
                 }

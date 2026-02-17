@@ -15,6 +15,9 @@ sealed class SyncState {
 
     /** (SERVER) Broker is running, mDNS advertised, connecting own client. */
     data class BrokerRunning(val port: Int) : SyncState()
+    
+    /** (SERVER) Broker is running but Wi-Fi is off; clients cannot discover or connect. */
+    data class BrokerRunningNoWifi(val port: Int) : SyncState()
 
     /** (CLIENT) Searching for MQTT broker via mDNS on the local network. */
     data object Discovering : SyncState()
@@ -39,6 +42,7 @@ sealed class SyncState {
         is Idle -> "Idle"
         is StartingBroker -> "Starting broker..."
         is BrokerRunning -> "Broker running (port $port)"
+        is BrokerRunningNoWifi -> "Broker running (Wi-Fi off)"
         is Discovering -> "Discovering broker..."
         is Connecting -> "Connecting to ${broker.host}:${broker.port}"
         is Connected -> "Connected (${if (broker.isLocal) "LAN" else "Cloud"})"

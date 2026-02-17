@@ -420,6 +420,7 @@ fun StatusCard(title: String, state: SyncState) {
         is SyncState.Idle -> Color.Gray to "Idle"
         is SyncState.StartingBroker -> Color(0xFFFFA000) to "Starting embedded broker..."
         is SyncState.BrokerRunning -> Color(0xFF4CAF50) to "Broker running (port ${state.port})"
+        is SyncState.BrokerRunningNoWifi -> Color(0xFFFF9800) to "Broker running (Wi-Fi off)"
         is SyncState.Discovering -> Color(0xFFFFA000) to "Discovering broker..."
         is SyncState.Connecting -> Color(0xFFFFA000) to "Connecting to ${state.broker.host}"
         is SyncState.Connected -> Color(0xFF4CAF50) to "Connected (${if (state.broker.isLocal) "LAN" else "Cloud"})"

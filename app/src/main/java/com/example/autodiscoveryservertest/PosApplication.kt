@@ -76,7 +76,8 @@ class PosApplication : Application() {
             cloudBrokerPort = CLOUD_BROKER_PORT,
             useTls = role == DeviceRole.CLIENT, // Clients use TLS; server connects to localhost
             useMtls = false,
-            cleanSession = false
+            cleanSession = false,
+            autoReconnect = false // Use single reconnection path via scheduleReconnect() to avoid race with connectionLost
         )
 
         syncEngine = SyncEngine(context = this, config = config, deviceRole = role)
@@ -92,3 +93,5 @@ class PosApplication : Application() {
         syncEngine?.stop()
     }
 }
+
+
