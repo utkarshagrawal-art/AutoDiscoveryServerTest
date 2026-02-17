@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.autodiscoveryservertest.config.DeviceRole
 import com.example.autodiscoveryservertest.data.entity.InboxMessage
+import com.example.autodiscoveryservertest.discovery.BrokerInfo
 import com.example.autodiscoveryservertest.network.NetworkState
 import com.example.autodiscoveryservertest.sync.SyncEngine
 import com.example.autodiscoveryservertest.sync.SyncState
@@ -261,6 +262,12 @@ fun SyncDashboard(
         // Network
         NetworkCard(networkState = networkState)
 
+        // Connected Server Info (for CLIENT devices)
+        val currentBroker = syncEngine.getCurrentBroker()
+        if (syncEngine.deviceRole == DeviceRole.CLIENT && currentBroker != null) {
+            BrokerInfoCard(broker = currentBroker)
+        }
+
         // Outbox + Inbox counters side by side
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -467,6 +474,40 @@ fun NetworkCard(networkState: NetworkState) {
             InfoRow("Internet", if (networkState.hasInternet) "Yes" else "No")
             InfoRow("LAN Reachable", if (networkState.canReachLan) "Yes" else "No")
             InfoRow("Cloud Reachable", if (networkState.canReachCloud) "Yes" else "No")
+        }
+    }
+}
+
+@Composable
+fun BrokerInfoCard(broker: BrokerInfo) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer
+        )
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                "Connected Server",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSecondaryContainer
+            )
+            InfoRow("Host", broker.host)
+            InfoRow("Port", broker.port.toString())
+            if (broker.serviceName.isNotEmpty()) {
+                InfoRow("Service", broker.serviceName)
+            }
+            InfoRow("Location", if (broker.isLocal) "LAN (Local)" else "Cloud (Remote)")
+            InfoRow("TLS", if (broker.useTls) "Enabled" else "Disabled")
+            if (broker.useWebSocket) {
+                InfoRow("Protocol", "WebSocket")
+            }
         }
     }
 }

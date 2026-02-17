@@ -3,8 +3,7 @@
   <component name="deploymentTargetSelector">
     <selectionStates>
       <SelectionState runConfigName="app">
-        <option name="selectionMode" value="DROPDOWN" />
-        <DropdownSelection timestamp="2026-02-16T11:08:49.566578300Z">
+        <option name="selectionMode" value="DROPDOWN" /><DropdownSelection timestamp="2026-02-17T11:19:41.500034100Z">
           <Target type="DEFAULT_BOOT">
             <handle>
               <DeviceId pluginId="PhysicalDevice" identifier="serial=257HCCM06886" />

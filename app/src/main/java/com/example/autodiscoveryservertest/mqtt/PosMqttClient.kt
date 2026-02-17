@@ -63,6 +63,11 @@ class PosMqttClient(
     }
 
     /**
+     * Returns the broker information for the current connection, or null if not connected.
+     */
+    fun getCurrentBroker(): BrokerInfo? = currentBroker
+
+    /**
      * Connects to the given broker. Destroys any existing client first
      * to ensure a clean state.
      * to ensure a clean state.

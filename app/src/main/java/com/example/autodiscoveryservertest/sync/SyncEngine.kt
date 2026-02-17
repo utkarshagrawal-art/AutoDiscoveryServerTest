@@ -158,6 +158,27 @@ class SyncEngine(
         Log.i(TAG, "SyncEngine stopped")
     }
 
+    /**
+     * Returns the broker information for the current connection, or null if not connected.
+     * For CLIENT devices, this shows which server device they're connected to.
+     */
+    fun getCurrentBroker(): BrokerInfo? {
+        return when (val currentState = _state.value) {
+            is SyncState.Connected -> currentState.broker
+            is SyncState.Syncing -> currentState.broker
+            is SyncState.Connecting -> currentState.broker
+            else -> {
+                // Fallback to lastConnectedBroker if state doesn't have broker info
+                // or get from mqttClient if connected
+                if (mqttClient.isConnected()) {
+                    mqttClient.getCurrentBroker() ?: lastConnectedBroker
+                } else {
+                    null
+                }
+            }
+        }
+    }
+
     // ══════════════════════════════════════════════════════════════════════
     // SERVER MODE
     // ══════════════════════════════════════════════════════════════════════
