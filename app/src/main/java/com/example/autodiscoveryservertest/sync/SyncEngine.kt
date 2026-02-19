@@ -201,7 +201,8 @@ class SyncEngine(
             discoveryManager.registerService(
                 port = EmbeddedBrokerManager.BROKER_PORT,
                 storeName = config.storeId,
-                deviceId = config.deviceId
+                deviceId = config.deviceId,
+                deviceName = config.deviceName.ifEmpty { null }
             )
 
             // Monitor network for mDNS re-advertisement
@@ -286,7 +287,8 @@ class SyncEngine(
             discoveryManager.registerService(
                 port = EmbeddedBrokerManager.BROKER_PORT,
                 storeName = config.storeId,
-                deviceId = config.deviceId
+                deviceId = config.deviceId,
+                deviceName = config.deviceName.ifEmpty { null }
             )
 
             // Wait and check if registration succeeded

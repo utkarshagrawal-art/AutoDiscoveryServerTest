@@ -1,6 +1,8 @@
 package com.example.autodiscoveryservertest
 
 import android.app.Application
+import android.os.Build
+import android.provider.Settings
 import android.util.Log
 import com.example.autodiscoveryservertest.config.DeviceRole
 import com.example.autodiscoveryservertest.config.RoleManager
@@ -67,11 +69,13 @@ class PosApplication : Application() {
 
         val keyStoreManager = KeyStoreManager(this)
         val deviceId = keyStoreManager.getDeviceId()
+        val deviceName = getDeviceName()
 
         val config = MqttConfig(
             clientId = "pos-$deviceId",
             storeId = STORE_ID,
             deviceId = deviceId,
+            deviceName = deviceName,
             cloudBrokerUrl = CLOUD_BROKER_URL,
             cloudBrokerPort = CLOUD_BROKER_PORT,
             useTls = role == DeviceRole.CLIENT, // Clients use TLS; server connects to localhost
@@ -85,7 +89,16 @@ class PosApplication : Application() {
 
         SyncForegroundService.start(this)
 
-        Log.i(TAG, "POS Application started (role=$role, device=$deviceId, store=$STORE_ID)")
+        Log.i(TAG, "POS Application started (role=$role, device=$deviceId, name=$deviceName, store=$STORE_ID)")
+    }
+
+    private fun getDeviceName(): String {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)
+                ?.takeIf { it.isNotBlank() } ?: Build.MODEL
+        } else {
+            Build.MODEL
+        }
     }
 
     override fun onTerminate() {

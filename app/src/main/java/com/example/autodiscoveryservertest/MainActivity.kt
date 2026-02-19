@@ -249,7 +249,7 @@ fun SyncDashboard(
             }
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = "Device: ${syncEngine.config.deviceId}  |  Store: ${syncEngine.config.storeId}",
+                text = "Device: ${syncEngine.config.deviceName.ifEmpty { syncEngine.config.deviceId }}  |  Store: ${syncEngine.config.storeId}",
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -498,6 +498,9 @@ fun BrokerInfoCard(broker: BrokerInfo) {
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSecondaryContainer
             )
+            if (broker.serverDeviceName != null) {
+                InfoRow("Server device", broker.serverDeviceName!!)
+            }
             InfoRow("Host", broker.host)
             InfoRow("Port", broker.port.toString())
             if (broker.serviceName.isNotEmpty()) {

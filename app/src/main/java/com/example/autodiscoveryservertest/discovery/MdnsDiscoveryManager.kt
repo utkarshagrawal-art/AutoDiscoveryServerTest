@@ -3,6 +3,7 @@ package com.example.autodiscoveryservertest.discovery
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -148,7 +149,11 @@ class MdnsDiscoveryManager(private val context: Context) {
             override fun onServiceResolved(info: NsdServiceInfo) {
                 val host = info.host?.hostAddress ?: return
                 val port = info.port
-                Log.i(TAG, "Broker resolved: $host:$port (${info.serviceName})")
+                val serverDeviceName =
+                    try {
+                        info.attributes?.get("device_name")?.let { String(it, Charsets.UTF_8) }
+                    } catch (_: Exception) { null }
+                Log.i(TAG, "Broker resolved: $host:$port (${info.serviceName}), deviceName=$serverDeviceName")
 
                 val isTls = port == 8883
 
@@ -156,6 +161,7 @@ class MdnsDiscoveryManager(private val context: Context) {
                     host = host,
                     port = port,
                     serviceName = info.serviceName,
+                    serverDeviceName = serverDeviceName,
                     isLocal = true,
                     useTls = isTls
                 )
@@ -175,7 +181,7 @@ class MdnsDiscoveryManager(private val context: Context) {
      * Safe to call multiple times — subsequent calls are no-ops if already registered
      * or if an unregister is in progress.
      */
-    fun registerService(port: Int, storeName: String = "store1", deviceId: String? = null) {
+    fun registerService(port: Int, storeName: String = "store1", deviceId: String? = null, deviceName: String? = null) {
         if (_isRegistered.value) {
             Log.d(TAG, "Service already registered; skipping")
             return
@@ -194,6 +200,11 @@ class MdnsDiscoveryManager(private val context: Context) {
             this.serviceName = serviceName
             serviceType = SERVICE_TYPE
             setPort(port)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !deviceName.isNullOrBlank()) {
+                try {
+                    setAttribute("device_name", deviceName)
+                } catch (_: Exception) { }
+            }
         }
 
         val listener = object : NsdManager.RegistrationListener {
