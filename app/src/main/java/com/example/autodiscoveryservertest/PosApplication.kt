@@ -7,6 +7,7 @@ import android.util.Log
 import com.example.autodiscoveryservertest.config.DeviceRole
 import com.example.autodiscoveryservertest.config.RoleManager
 import com.example.autodiscoveryservertest.config.SyncConfig
+import com.example.autodiscoveryservertest.data.db.PosDatabase
 import com.example.autodiscoveryservertest.security.KeyStoreManager
 import com.example.autodiscoveryservertest.sync.SyncEngine
 import com.example.autodiscoveryservertest.sync.SyncForegroundService
@@ -85,6 +86,27 @@ class PosApplication : Application() {
         SyncForegroundService.start(this)
 
         Log.i(TAG, "POS Application started (role=$role, syncCode=$syncCode, device=$deviceId, name=$deviceName, store=$STORE_ID)")
+    }
+
+    /**
+     * Full reset so app behaves like fresh install:
+     * - stop engine/service
+     * - clear role + sync code
+     * - clear device identity (prefs + keystore alias)
+     * - wipe local database
+     */
+    fun resetToFreshInstall() {
+        try {
+            syncEngine?.stop()
+        } catch (_: Exception) { }
+        syncEngine = null
+        SyncForegroundService.stop(this)
+
+        roleManager.clearAll()
+        KeyStoreManager(this).clearDeviceIdentity()
+        PosDatabase.reset(this)
+
+        Log.i(TAG, "Application reset to fresh-install state")
     }
 
     private fun getDeviceName(): String {

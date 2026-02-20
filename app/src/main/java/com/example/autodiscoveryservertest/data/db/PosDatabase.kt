@@ -17,6 +17,8 @@ abstract class PosDatabase : RoomDatabase() {
     abstract fun relayDao(): RelayDao
 
     companion object {
+        private const val DB_NAME = "pos_sync_database"
+
         @Volatile
         private var INSTANCE: PosDatabase? = null
 
@@ -25,11 +27,22 @@ abstract class PosDatabase : RoomDatabase() {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     PosDatabase::class.java,
-                    "pos_sync_database"
+                    DB_NAME
                 )
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }
+            }
+        }
+
+        /** Wipes DB and resets singleton, equivalent to fresh install DB state. */
+        fun reset(context: Context) {
+            synchronized(this) {
+                try {
+                    INSTANCE?.close()
+                } catch (_: Exception) { }
+                INSTANCE = null
+                context.applicationContext.deleteDatabase(DB_NAME)
             }
         }
     }

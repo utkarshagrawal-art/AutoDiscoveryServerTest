@@ -100,4 +100,25 @@ class KeyStoreManager(private val context: Context) {
         val hash = digest.digest(cert.encoded)
         return hash.take(8).joinToString("") { "%02x".format(it) }
     }
+
+    /**
+     * Clears local device identity so next launch behaves like fresh install:
+     * - removes generated deviceId from SharedPreferences
+     * - deletes keystore alias if present
+     */
+    fun clearDeviceIdentity() {
+        try {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(PREF_DEVICE_ID)
+                .apply()
+
+            if (keyStore.containsAlias(DEVICE_KEY_ALIAS)) {
+                keyStore.deleteEntry(DEVICE_KEY_ALIAS)
+            }
+            Log.i(TAG, "Device identity cleared")
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to clear device identity", e)
+        }
+    }
 }

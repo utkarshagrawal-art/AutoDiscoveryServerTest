@@ -113,8 +113,7 @@ class MainActivity : ComponentActivity() {
                             syncEngine = app.syncEngine!!,
                             modifier = Modifier.padding(innerPadding),
                             onResetRole = {
-                                app.syncEngine?.stop()
-                                app.roleManager.clearAll()
+                                app.resetToFreshInstall()
                                 recreate()
                             }
                         )
