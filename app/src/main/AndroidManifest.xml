@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Network permissions for MQTT and mDNS discovery -->
+    <!-- Network permissions for HTTP sync API and mDNS discovery -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -23,7 +23,8 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:largeHeap="true"
-        android:theme="@style/Theme.AutoDiscoveryServerTest">
+        android:theme="@style/Theme.AutoDiscoveryServerTest"
+        android:usesCleartextTraffic="true">
 
         <activity
             android:name=".MainActivity"
@@ -36,7 +37,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Foreground service keeps MQTT alive and outbox processing running -->
+        <!-- Foreground service keeps sync API client and outbox processing running -->
         <service
             android:name=".sync.SyncForegroundService"
             android:foregroundServiceType="dataSync"

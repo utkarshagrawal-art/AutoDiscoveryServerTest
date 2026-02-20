@@ -26,14 +26,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,7 +55,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.autodiscoveryservertest.config.DeviceRole
-import com.example.autodiscoveryservertest.data.entity.InboxMessage
 import com.example.autodiscoveryservertest.discovery.BrokerInfo
 import com.example.autodiscoveryservertest.network.NetworkState
 import com.example.autodiscoveryservertest.sync.SyncEngine
@@ -59,6 +62,7 @@ import com.example.autodiscoveryservertest.sync.SyncState
 import com.example.autodiscoveryservertest.ui.theme.AutoDiscoveryServerTestTheme
 import com.google.gson.Gson
 import com.google.gson.JsonObject
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -84,29 +88,107 @@ class MainActivity : ComponentActivity() {
         setContent {
             AutoDiscoveryServerTestTheme {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
+                    var showRoleScreen by remember { mutableStateOf(!app.roleManager.getSyncCode().isNullOrBlank()) }
                     var engineReady by remember { mutableStateOf(app.syncEngine != null) }
 
-                    if (!engineReady) {
-                        RoleSelectionScreen(
+                    when {
+                        !showRoleScreen -> SyncCodeScreen(
                             modifier = Modifier.padding(innerPadding),
-                            onRoleSelected = { role ->
-                                app.initializeSyncEngine(role)
-                                engineReady = true
+                            onSyncCodeSubmitted = { syncCode ->
+                                app.roleManager.setSyncCode(syncCode)
+                                showRoleScreen = true
                             }
                         )
-                    } else {
-                        SyncDashboard(
+                        !engineReady -> RoleSelectionScreen(
+                            modifier = Modifier.padding(innerPadding),
+                            onRoleSelected = { role ->
+                                val syncCode = app.roleManager.getSyncCode()
+                                if (!syncCode.isNullOrBlank()) {
+                                    app.initializeSyncEngine(role, syncCode)
+                                    engineReady = true
+                                }
+                            }
+                        )
+                        else -> SyncDashboard(
                             syncEngine = app.syncEngine!!,
                             modifier = Modifier.padding(innerPadding),
                             onResetRole = {
                                 app.syncEngine?.stop()
-                                app.roleManager.clearRole()
+                                app.roleManager.clearAll()
                                 recreate()
                             }
                         )
                     }
                 }
             }
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// SYNC CODE SCREEN (first screen — same code on server and client)
+// ═══════════════════════════════════════════════════════════════════════════
+
+private val SYNC_CODE_VALID_PATTERN = Regex("^[a-zA-Z0-9-]{1,24}$")
+
+@Composable
+fun SyncCodeScreen(
+    modifier: Modifier = Modifier,
+    onSyncCodeSubmitted: (String) -> Unit
+) {
+    var syncCode by remember { mutableStateOf("") }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(32.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = "Sync Code",
+            style = MaterialTheme.typography.headlineLarge,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = "Enter the same code on this device and the other device. Only devices with the same code can discover each other.",
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(32.dp))
+
+        OutlinedTextField(
+            value = syncCode,
+            onValueChange = {
+                syncCode = it
+                errorMessage = null
+            },
+            label = { Text("Sync code") },
+            placeholder = { Text("e.g. store1 or mypos") },
+            singleLine = true,
+            isError = errorMessage != null,
+            supportingText = errorMessage?.let { { Text(it) } },
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(modifier = Modifier.height(24.dp))
+
+        Button(
+            onClick = {
+                val trimmed = syncCode.trim()
+                when {
+                    trimmed.isBlank() -> errorMessage = "Enter a sync code"
+                    !SYNC_CODE_VALID_PATTERN.matches(trimmed) -> errorMessage =
+                        "Use only letters, numbers, and hyphens (max 24 characters)"
+                    else -> onSyncCodeSubmitted(trimmed)
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Continue", fontWeight = FontWeight.Bold)
         }
     }
 }
@@ -154,7 +236,7 @@ fun RoleSelectionScreen(
                 Text("Main Terminal", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    "Runs the MQTT broker. Other devices connect to this one. Only ONE device per store should be the main terminal.",
+                    "Runs the HTTP sync server. Other devices connect to this one. Only ONE device per store should be the main terminal.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center
@@ -209,11 +291,55 @@ fun SyncDashboard(
 ) {
     val syncState by syncEngine.state.collectAsState()
     val networkState by syncEngine.networkMonitor.networkState.collectAsState()
-    val pendingCount by syncEngine.outboxRepository.pendingCount().collectAsState(initial = 0)
-    val syncedCount by syncEngine.outboxRepository.syncedCount().collectAsState(initial = 0)
-    val inboxCount by syncEngine.inboxRepository.totalCount().collectAsState(initial = 0)
-    val recentMessages by syncEngine.inboxRepository.recentMessages(10).collectAsState(initial = emptyList())
+    val serverStoredCount by syncEngine.serverStoredCount.collectAsState(initial = 0)
+    val latestServerMessage by syncEngine.serverLatestMessage.collectAsState(initial = null)
+    val clientStatus by syncEngine.clientRequestStatus.collectAsState()
+    var simpleValue by remember { mutableStateOf("") }
+    var showServerDisconnectedDialog by remember { mutableStateOf(false) }
+    var isRediscovering by remember { mutableStateOf(false) }
+    var rediscoveryAttempt by remember { mutableStateOf(0) }
+    var rediscoveryCountdownSec by remember { mutableStateOf(0) }
+    var showManualIpDialog by remember { mutableStateOf(false) }
+    var manualIp by remember { mutableStateOf("") }
+    var manualPort by remember { mutableStateOf("8080") }
     val scope = rememberCoroutineScope()
+    val startRediscovery: () -> Unit = {
+        scope.launch {
+            isRediscovering = true
+            showServerDisconnectedDialog = true
+            showManualIpDialog = false
+            for (attempt in 1..5) {
+                rediscoveryAttempt = attempt
+                rediscoveryCountdownSec = 0
+                val found = syncEngine.tryRediscoverServerViaMdns()
+                if (found) {
+                    isRediscovering = false
+                    showServerDisconnectedDialog = false
+                    return@launch
+                }
+                if (attempt < 5) {
+                    for (sec in 15 downTo 1) {
+                        rediscoveryCountdownSec = sec
+                        delay(1_000)
+                    }
+                }
+            }
+            isRediscovering = false
+            rediscoveryCountdownSec = 0
+            showManualIpDialog = true
+        }
+    }
+
+    // If client remains in Discovering for too long, proactively show the recovery popup.
+    LaunchedEffect(syncEngine.deviceRole, syncState) {
+        if (syncEngine.deviceRole == DeviceRole.CLIENT && syncState is SyncState.Discovering) {
+            delay(15_000)
+            val stillDiscovering = syncEngine.state.value is SyncState.Discovering
+            if (stillDiscovering && !isRediscovering && !showServerDisconnectedDialog && !showManualIpDialog) {
+                startRediscovery()
+            }
+        }
+    }
 
     Column(
         modifier = modifier
@@ -268,142 +394,154 @@ fun SyncDashboard(
             BrokerInfoCard(broker = currentBroker)
         }
 
-        // Outbox + Inbox counters side by side
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            CounterCard(
-                title = "Outbox",
-                subtitle = if (pendingCount == 0) "All synced" else "$pendingCount pending",
-                count = syncedCount,
-                countLabel = "synced",
-                countColor = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.weight(1f)
-            )
-            CounterCard(
-                title = "Inbox",
-                subtitle = "From other devices",
-                count = inboxCount,
-                countLabel = "received",
-                countColor = Color(0xFF4CAF50),
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        // Pending indicator
-        if (pendingCount > 0) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
-                shape = RoundedCornerShape(8.dp)
-            ) {
-                Text(
-                    text = "$pendingCount messages waiting to sync...",
-                    modifier = Modifier.padding(12.dp),
-                    color = MaterialTheme.colorScheme.onErrorContainer,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-        }
-
         HorizontalDivider()
 
-        // ── Received Messages Feed ──────────────────────────────────────
+        // ── Simple API (manual trigger only) ────────────────────────────
         Text(
-            text = "Received Messages",
+            text = "Simple API",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold
         )
 
-        if (recentMessages.isEmpty()) {
+        if (syncEngine.deviceRole == DeviceRole.CLIENT) {
+            OutlinedTextField(
+                value = simpleValue,
+                onValueChange = { simpleValue = it },
+                label = { Text("Value to send") },
+                placeholder = { Text("Type value") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Button(
+                onClick = {
+                    scope.launch {
+                        if (simpleValue.isNotBlank()) {
+                            val ok = syncEngine.sendSimpleValue(simpleValue.trim())
+                            if (!ok) {
+                                startRediscovery()
+                            }
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Send to Server")
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Client status: $clientStatus",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(8.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
             ) {
-                Text(
-                    text = "No messages received yet.\nSend an order from another device to see it here.",
-                    modifier = Modifier.padding(16.dp),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
-            }
-        } else {
-            recentMessages.forEach { msg ->
-                ReceivedMessageCard(message = msg)
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text(
+                        text = "Stored values on server: $serverStoredCount",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Latest value: ${latestServerMessage?.payload ?: "-"}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
 
-        HorizontalDivider()
-
-        // ── Test Actions ────────────────────────────────────────────────
-        Text(
-            text = "Send Data",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold
-        )
-
-        Button(
-            onClick = {
-                scope.launch {
-                    val orderJson = """
-                        {
-                            "messageId": "${java.util.UUID.randomUUID()}",
-                            "type": "order",
-                            "orderId": "ORD-${System.currentTimeMillis()}",
-                            "items": [{"name": "Espresso", "qty": 2, "price": 4.50}],
-                            "total": 9.00,
-                            "timestamp": ${System.currentTimeMillis()}
+        if (showServerDisconnectedDialog) {
+            AlertDialog(
+                onDismissRequest = {
+                    if (!isRediscovering) showServerDisconnectedDialog = false
+                },
+                title = { Text("Server Disconnected") },
+                text = {
+                    if (isRediscovering) {
+                        Text(
+                            "Trying mDNS rediscovery...\n" +
+                                "Attempt $rediscoveryAttempt/5\n" +
+                                (if (rediscoveryCountdownSec > 0) "Next attempt in ${rediscoveryCountdownSec}s" else "Checking now...")
+                        )
+                    } else {
+                        Text("Make sure the server is connected to LAN/Router and on the same network as client.")
+                    }
+                },
+                confirmButton = {
+                    if (isRediscovering) {
+                        TextButton(onClick = { }) {
+                            Text("Searching...")
                         }
-                    """.trimIndent()
-                    syncEngine.publishOrder(orderJson)
-                }
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) { Text("Send Test Order") }
-
-        Button(
-            onClick = {
-                scope.launch {
-                    val inventoryJson = """
-                        {
-                            "messageId": "${java.util.UUID.randomUUID()}",
-                            "type": "inventory",
-                            "sku": "SKU-001",
-                            "delta": -2,
-                            "reason": "sold",
-                            "timestamp": ${System.currentTimeMillis()}
+                    } else {
+                        TextButton(onClick = { startRediscovery() }) {
+                            Text("Try Again")
                         }
-                    """.trimIndent()
-                    syncEngine.publishInventoryUpdate(inventoryJson)
-                }
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) { Text("Send Inventory Update") }
-
-        Button(
-            onClick = {
-                scope.launch {
-                    repeat(5) { i ->
-                        val payload = """
-                            {
-                                "messageId": "${java.util.UUID.randomUUID()}",
-                                "type": "order",
-                                "orderId": "BATCH-${System.currentTimeMillis()}-$i",
-                                "items": [{"name": "Item $i", "qty": 1, "price": ${i + 1}.00}],
-                                "total": ${i + 1}.00,
-                                "timestamp": ${System.currentTimeMillis()}
-                            }
-                        """.trimIndent()
-                        syncEngine.publishOrder(payload)
+                    }
+                },
+                dismissButton = {
+                    if (!isRediscovering) {
+                        TextButton(onClick = { showManualIpDialog = true }) {
+                            Text("Enter Manual IP")
+                        }
                     }
                 }
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) { Text("Send 5 Orders (Batch)") }
+            )
+        }
+
+        if (showManualIpDialog) {
+            AlertDialog(
+                onDismissRequest = { showManualIpDialog = false },
+                title = { Text("Connect via Manual IP") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Enter server IP and port.")
+                        OutlinedTextField(
+                            value = manualIp,
+                            onValueChange = { manualIp = it },
+                            label = { Text("Server IP") },
+                            placeholder = { Text("e.g. 192.168.1.100") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = manualPort,
+                            onValueChange = { manualPort = it },
+                            label = { Text("Port") },
+                            placeholder = { Text("8080") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            scope.launch {
+                                val port = manualPort.toIntOrNull() ?: 8080
+                                val ok = syncEngine.connectToManualServer(manualIp.trim(), port)
+                                if (ok) {
+                                    showManualIpDialog = false
+                                    showServerDisconnectedDialog = false
+                                }
+                            }
+                        }
+                    ) {
+                        Text("Connect")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showManualIpDialog = false }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
 
         HorizontalDivider()
 
@@ -511,128 +649,6 @@ fun BrokerInfoCard(broker: BrokerInfo) {
             if (broker.useWebSocket) {
                 InfoRow("Protocol", "WebSocket")
             }
-        }
-    }
-}
-
-@Composable
-fun CounterCard(
-    title: String,
-    subtitle: String,
-    count: Int,
-    countLabel: String,
-    countColor: Color,
-    modifier: Modifier = Modifier
-) {
-    Card(
-        modifier = modifier,
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-        shape = RoundedCornerShape(12.dp)
-    ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "$count",
-                fontSize = 32.sp,
-                fontWeight = FontWeight.Bold,
-                color = countColor
-            )
-            Text(
-                text = countLabel,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center
-            )
-        }
-    }
-}
-
-@Composable
-fun ReceivedMessageCard(message: InboxMessage) {
-    val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
-    val timeStr = remember(message.receivedAt) { timeFormat.format(Date(message.receivedAt)) }
-
-    // Parse topic to get category and sender
-    val parts = message.topic.split("/")
-    val category = if (parts.size >= 3) parts[2].uppercase() else "MSG"
-    val senderId = if (parts.size >= 4) parts[3] else "unknown"
-
-    // Try to extract readable info from JSON payload
-    val summary = remember(message.payload) {
-        try {
-            val json = Gson().fromJson(message.payload, JsonObject::class.java)
-            when {
-                json.has("orderId") -> "Order: ${json.get("orderId").asString}"
-                json.has("sku") -> "SKU: ${json.get("sku").asString} (${json.get("delta")?.asString ?: ""})"
-                else -> message.payload.take(60)
-            }
-        } catch (_: Exception) {
-            message.payload.take(60)
-        }
-    }
-
-    val categoryColor = when (category) {
-        "ORDERS" -> Color(0xFF2196F3)
-        "INVENTORY" -> Color(0xFFFF9800)
-        else -> Color.Gray
-    }
-
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-        shape = RoundedCornerShape(8.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // Category badge
-            Box(
-                modifier = Modifier
-                    .background(categoryColor, RoundedCornerShape(4.dp))
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
-            ) {
-                Text(
-                    text = category,
-                    color = Color.White,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-
-            Spacer(modifier = Modifier.width(10.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = summary,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "From: $senderId",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            Text(
-                text = timeStr,
-                style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
     }
 }

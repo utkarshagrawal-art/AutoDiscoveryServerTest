@@ -1,15 +1,15 @@
 package com.example.autodiscoveryservertest.discovery
 
 /**
- * Describes a discovered (or configured) MQTT broker endpoint.
+ * Describes a discovered (or configured) sync server endpoint (HTTP API).
  *
- * @property host      IP address or hostname of the broker.
- * @property port      TCP port (1883 plain, 8883 TLS, 8083/8084 WebSocket).
+ * @property host      IP address or hostname of the server.
+ * @property port      HTTP port (e.g. 8080 for Ktor).
  * @property serviceName  mDNS service instance name (e.g. "pos-broker-store42").
  * @property serverDeviceName  Server device name from mDNS TXT (when discovered via NSD).
  * @property isLocal   True if discovered on LAN via mDNS; false for cloud fallback.
- * @property useTls    Whether to use TLS (should always be true in production).
- * @property useWebSocket  Whether to connect via WebSocket (WAN fallback).
+ * @property useTls    Whether to use HTTPS (typically false for LAN).
+ * @property useWebSocket  Unused (kept for compatibility).
  * @property discoveredAt  Timestamp for freshness comparison.
  */
 data class BrokerInfo(

@@ -6,6 +6,7 @@ import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
+import java.security.MessageDigest
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -13,7 +14,10 @@ import kotlinx.coroutines.flow.asStateFlow
  * Discovers MQTT broker(s) on the local network using mDNS / DNS-SD
  * via Android's [NsdManager].
  *
- * The broker must advertise itself as service type `_mqtt._tcp.`.
+ * Service type is derived from the sync code via a one-way hash:
+ * `_possync_{hash(syncCode)}._tcp.` so the sync code is never broadcast.
+ * Only devices that enter the same sync code compute the same hash and discover each other.
+ * The discovered service is an HTTP API server (Ktor); port is the HTTP port (e.g. 8080).
  *
  * Lifecycle:
  *   1. Call [startDiscovery] when Wi-Fi is available (CLIENT mode).
@@ -21,18 +25,28 @@ import kotlinx.coroutines.flow.asStateFlow
  *   3. Call [stopDiscovery] when no longer needed or Wi-Fi is lost.
  *
  * For SERVER mode:
- *   1. Call [registerService] to advertise the embedded broker.
+ *   1. Call [registerService] to advertise the embedded HTTP server.
  *   2. Call [unregisterService] on shutdown.
  */
-
-
-class MdnsDiscoveryManager(private val context: Context) {
+class MdnsDiscoveryManager(
+    private val context: Context,
+    private val syncCode: String
+) {
 
     companion object {
         private const val TAG = "MdnsDiscovery"
-        private const val SERVICE_TYPE = "_mqtt._tcp."
         private const val POS_SERVICE_PREFIX = "pos-broker"
+
+        /** Builds DNS-SD service type from a one-way hash of the sync code so it is not broadcast. */
+        fun serviceTypeForSyncCode(syncCode: String): String {
+            val normalized = syncCode.trim().lowercase().ifEmpty { "default" }
+            val digest = MessageDigest.getInstance("SHA-256").digest(normalized.toByteArray(Charsets.UTF_8))
+            val hex = digest.joinToString("") { "%02x".format(it) }.take(32) // 32-char hex fits DNS label
+            return "_possync_$hex._tcp."
+        }
     }
+
+    private val serviceType: String = serviceTypeForSyncCode(syncCode)
 
     private val nsdManager: NsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
 
@@ -113,7 +127,7 @@ class MdnsDiscoveryManager(private val context: Context) {
 
         discoveryListener = listener
         try {
-            nsdManager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+            nsdManager.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start mDNS discovery", e)
             _isDiscovering.value = false
@@ -198,7 +212,7 @@ class MdnsDiscoveryManager(private val context: Context) {
 
         val serviceInfo = NsdServiceInfo().apply {
             this.serviceName = serviceName
-            serviceType = SERVICE_TYPE
+            this.serviceType = this@MdnsDiscoveryManager.serviceType
             setPort(port)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !deviceName.isNullOrBlank()) {
                 try {

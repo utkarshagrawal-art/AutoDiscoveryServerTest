@@ -2,22 +2,18 @@ package com.example.autodiscoveryservertest.sync
 
 import android.content.Context
 import android.util.Log
-import com.example.autodiscoveryservertest.broker.EmbeddedBrokerManager
+import com.example.autodiscoveryservertest.api.SimpleValueRequest
+import com.example.autodiscoveryservertest.api.SyncApi
+import com.example.autodiscoveryservertest.api.SyncApiClient
 import com.example.autodiscoveryservertest.config.DeviceRole
+import com.example.autodiscoveryservertest.config.SyncConfig
 import com.example.autodiscoveryservertest.data.db.PosDatabase
-import com.example.autodiscoveryservertest.data.repository.InboxRepository
-import com.example.autodiscoveryservertest.data.repository.OutboxRepository
 import com.example.autodiscoveryservertest.discovery.BrokerInfo
 import com.example.autodiscoveryservertest.discovery.MdnsDiscoveryManager
-import com.example.autodiscoveryservertest.mqtt.MqttConfig
-import com.example.autodiscoveryservertest.mqtt.PosMqttClient
-import com.example.autodiscoveryservertest.mqtt.TopicManager
 import com.example.autodiscoveryservertest.network.NetworkMonitor
 import com.example.autodiscoveryservertest.network.NetworkState
+import com.example.autodiscoveryservertest.server.EmbeddedHttpServer
 import com.example.autodiscoveryservertest.security.KeyStoreManager
-import com.example.autodiscoveryservertest.security.TlsHelper
-import com.google.gson.Gson
-import com.google.gson.JsonObject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,94 +27,65 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
-import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken
-import org.eclipse.paho.client.mqttv3.MqttMessage
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 
 /**
  * Central orchestrator for the POS sync system. Role-aware.
+ * Uses HTTP API (Ktor server, Retrofit client) instead of MQTT.
  *
- * ## SERVER mode lifecycle:
- * ```
- * start()
- *   ├── Start embedded Moquette broker
- *   ├── Advertise via mDNS (_mqtt._tcp)
- *   ├── Connect own MQTT client to localhost
- *   ├── Subscribe + drain outbox
- *   └── Broker stays running regardless of Wi-Fi state
- * ```
- *
- * ## CLIENT mode lifecycle:
- * ```
- * start()
- *   ├── Start network monitor
- *   ├── On Wi-Fi: discover broker via mDNS
- *   ├── On broker found: connect MQTT (TLS optional)
- *   ├── On connected: subscribe + drain outbox
- *   ├── On Wi-Fi lost: go offline, queue locally
- *   ├── On Wi-Fi back: auto-rediscover & reconnect
- *   └── If LAN fails + internet available: cloud fallback
- * ```
+ * ## SERVER mode:
+ *   Start embedded Ktor HTTP server, advertise via mDNS (_possync_{hash}._tcp), connect own client to localhost.
+ * ## CLIENT mode:
+ *   Discover server via mDNS, connect via Retrofit, push outbox and poll inbox.
  */
 class SyncEngine(
     private val context: Context,
-    val config: MqttConfig,
-    val deviceRole: DeviceRole
+    val config: SyncConfig,
+    val deviceRole: DeviceRole,
+    private val syncCode: String
 ) {
 
     companion object {
         private const val TAG = "SyncEngine"
-        private const val CLOUD_FALLBACK_DELAY_MS = 10_000L
         private const val RECONNECT_DELAY_MS = 3_000L
-        private const val HEARTBEAT_INTERVAL_MS = 30_000L
-        private const val PURGE_INTERVAL_MS = 6 * 60 * 60 * 1000L
         private const val NETWORK_DEBOUNCE_MS = 1_500L
         private const val MDNS_SETTLE_DELAY_MS = 2_000L
-        /** When client is on LAN but not connected, retry discovery this often (e.g. server came online later). */
-        private const val LAN_DISCOVERY_RETRY_INTERVAL_MS = 20_000L
     }
 
-    // ── Dependencies ────────────────────────────────────────────────────
-
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val gson = Gson()
 
     private val database = PosDatabase.getInstance(context)
-    val outboxRepository = OutboxRepository(database.outboxDao())
-    val inboxRepository = InboxRepository(database.inboxDao())
+    private val relayDao = database.relayDao()
 
     private val keyStoreManager = KeyStoreManager(context)
-    private val tlsHelper = TlsHelper(context, keyStoreManager)
-
     val networkMonitor = NetworkMonitor(context)
-    val discoveryManager = MdnsDiscoveryManager(context)
-    val topicManager = TopicManager(config)
+    val discoveryManager = MdnsDiscoveryManager(context, syncCode)
 
-    private val mqttClient = PosMqttClient(context, config, tlsHelper)
-    private val outboxProcessor = OutboxProcessor(outboxRepository, mqttClient, scope)
+    @Volatile
+    private var currentApi: SyncApi? = null
 
-    private val embeddedBroker: EmbeddedBrokerManager? =
-        if (deviceRole == DeviceRole.SERVER) EmbeddedBrokerManager(context) else null
-
-    // ── State ───────────────────────────────────────────────────────────
+    private val embeddedHttpServer: EmbeddedHttpServer? =
+        if (deviceRole == DeviceRole.SERVER) EmbeddedHttpServer(context) else null
 
     private val _state = MutableStateFlow<SyncState>(SyncState.Idle)
     val state: StateFlow<SyncState> = _state.asStateFlow()
 
     private var networkObserverJob: Job? = null
     private var discoveryObserverJob: Job? = null
-    private var heartbeatJob: Job? = null
-    private var purgeJob: Job? = null
-    private var cloudFallbackJob: Job? = null
     private var reconnectJob: Job? = null
-    /** Client only: periodically retry LAN discovery when server was absent at startup. */
-    private var lanDiscoveryRetryJob: Job? = null
 
-    // Prevents overlapping connect attempts
     @Volatile
     private var connectInProgress = false
 
-    /** Last broker we successfully connected to; used for UI (LAN vs Cloud) after reconnect. */
     private var lastConnectedBroker: BrokerInfo? = null
+    val serverStoredCount = relayDao.countAllFlow()
+    val serverLatestMessage = relayDao.latestMessageFlow()
+
+    private val _clientRequestStatus = MutableStateFlow("Idle")
+    val clientRequestStatus: StateFlow<String> = _clientRequestStatus.asStateFlow()
 
     // ── Lifecycle ───────────────────────────────────────────────────────
 
@@ -126,7 +93,6 @@ class SyncEngine(
         Log.i(TAG, "SyncEngine starting (role=$deviceRole, device=${config.deviceId}, store=${config.storeId})")
 
         keyStoreManager.ensureDeviceKeyPair()
-        startPurgeJob()
 
         when (deviceRole) {
             DeviceRole.SERVER -> startAsServer()
@@ -138,44 +104,28 @@ class SyncEngine(
 
     fun stop() {
         Log.i(TAG, "SyncEngine stopping")
-        heartbeatJob?.cancel()
-        purgeJob?.cancel()
-        cloudFallbackJob?.cancel()
         networkObserverJob?.cancel()
         discoveryObserverJob?.cancel()
         reconnectJob?.cancel()
-        lanDiscoveryRetryJob?.cancel()
 
-        outboxProcessor.stopProcessing()
-        mqttClient.destroy()
+        currentApi = null
         discoveryManager.destroy()
         networkMonitor.stopMonitoring()
 
-        embeddedBroker?.stop()
+        embeddedHttpServer?.stop()
 
         _state.value = SyncState.Idle
         scope.cancel()
         Log.i(TAG, "SyncEngine stopped")
     }
 
-    /**
-     * Returns the broker information for the current connection, or null if not connected.
-     * For CLIENT devices, this shows which server device they're connected to.
-     */
+    /** Returns the server (broker) info for the current connection, or null if not connected. */
     fun getCurrentBroker(): BrokerInfo? {
         return when (val currentState = _state.value) {
             is SyncState.Connected -> currentState.broker
             is SyncState.Syncing -> currentState.broker
             is SyncState.Connecting -> currentState.broker
-            else -> {
-                // Fallback to lastConnectedBroker if state doesn't have broker info
-                // or get from mqttClient if connected
-                if (mqttClient.isConnected()) {
-                    mqttClient.getCurrentBroker() ?: lastConnectedBroker
-                } else {
-                    null
-                }
-            }
+            else -> lastConnectedBroker
         }
     }
 
@@ -187,37 +137,35 @@ class SyncEngine(
         _state.value = SyncState.StartingBroker
 
         scope.launch {
-            val started = embeddedBroker?.start() ?: false
+            val port = EmbeddedHttpServer.DEFAULT_PORT
+            val started = embeddedHttpServer?.start(port) ?: false
             if (!started) {
-                _state.value = SyncState.Error("Failed to start embedded broker", 5)
+                _state.value = SyncState.Error("Failed to start HTTP server", 5)
                 delay(5_000)
                 startAsServer()
                 return@launch
             }
 
-            _state.value = SyncState.BrokerRunning(EmbeddedBrokerManager.BROKER_PORT)
+            _state.value = SyncState.BrokerRunning(port)
 
-            // Advertise via mDNS so clients can find us (unique name per device when 2+ servers)
             discoveryManager.registerService(
-                port = EmbeddedBrokerManager.BROKER_PORT,
+                port = port,
                 storeName = config.storeId,
                 deviceId = config.deviceId,
                 deviceName = config.deviceName.ifEmpty { null }
             )
 
-            // Monitor network for mDNS re-advertisement
             networkMonitor.startMonitoring()
             observeNetworkForServer()
 
-            // Connect our own MQTT client to the local broker
             val localBroker = BrokerInfo(
                 host = "127.0.0.1",
-                port = EmbeddedBrokerManager.BROKER_PORT,
-                serviceName = "local-embedded-broker",
+                port = port,
+                serviceName = "local-http-server",
                 isLocal = true,
                 useTls = false
             )
-            connectToBroker(localBroker)
+            connectToServer(localBroker)
         }
     }
 
@@ -255,8 +203,7 @@ class SyncEngine(
                         discoveryManager.unregisterService()
                         delay(MDNS_SETTLE_DELAY_MS)
                         retryRegisterService()
-                        // After mDNS is registered, if MQTT client is still connected, restore Connected state
-                        if (mqttClient.isConnected() && lastConnectedBroker != null) {
+                        if (currentApi != null && lastConnectedBroker != null) {
                             _state.value = SyncState.Connected(lastConnectedBroker!!)
                         }
                     } else if (!isWifiNow && wasWifiAvailable) {
@@ -266,7 +213,7 @@ class SyncEngine(
                         // Update state to reflect that clients can't discover/connect
                         val currentState = _state.value
                         if (currentState is SyncState.Connected || currentState is SyncState.Syncing || currentState is SyncState.BrokerRunning) {
-                            _state.value = SyncState.BrokerRunningNoWifi(EmbeddedBrokerManager.BROKER_PORT)
+                            _state.value = SyncState.BrokerRunningNoWifi(EmbeddedHttpServer.DEFAULT_PORT)
                         }
                     }
                     
@@ -285,23 +232,20 @@ class SyncEngine(
     private suspend fun retryRegisterService(maxRetries: Int = 3) {
         for (attempt in 1..maxRetries) {
             discoveryManager.registerService(
-                port = EmbeddedBrokerManager.BROKER_PORT,
+                port = EmbeddedHttpServer.DEFAULT_PORT,
                 storeName = config.storeId,
                 deviceId = config.deviceId,
                 deviceName = config.deviceName.ifEmpty { null }
             )
 
-            // Wait and check if registration succeeded
             delay(2_000L)
 
             if (discoveryManager.isRegistered.value) {
                 Log.i(TAG, "[SERVER] mDNS re-registration succeeded on attempt $attempt")
-                // If MQTT client is still connected, restore Connected state
-                if (mqttClient.isConnected() && lastConnectedBroker != null) {
+                if (currentApi != null && lastConnectedBroker != null) {
                     _state.value = SyncState.Connected(lastConnectedBroker!!)
                 } else {
-                    // Broker is running and advertised, but own client not connected yet
-                    _state.value = SyncState.BrokerRunning(EmbeddedBrokerManager.BROKER_PORT)
+                    _state.value = SyncState.BrokerRunning(EmbeddedHttpServer.DEFAULT_PORT)
                 }
                 return
             }
@@ -319,7 +263,6 @@ class SyncEngine(
     private fun startAsClient() {
         networkMonitor.startMonitoring()
         observeNetworkForClient()
-        startLanDiscoveryRetryLoop()
     }
 
     /**
@@ -350,13 +293,11 @@ class SyncEngine(
                 goOffline()
             }
             networkState.canReachLan -> {
-                cancelCloudFallback()
                 // When Wi-Fi becomes available (including network switches), always force reconnection
                 // because the old connection might be to a different network's broker IP
                 if (isActivelyConnected()) {
-                    Log.i(TAG, "[CLIENT] Network changed; disconnecting old connection and rediscovering")
-                    // Force disconnect to clear stale connection
-                    mqttClient.destroy()
+                    Log.i(TAG, "[CLIENT] Network changed; disconnecting and rediscovering")
+                    currentApi = null
                     connectInProgress = false
                     discoveryManager.resetBrokerFound()
                 }
@@ -364,9 +305,8 @@ class SyncEngine(
             }
             networkState.canReachCloud -> {
                 if (isActivelyConnected()) {
-                    // Even if connected, network might have changed - force reconnect
                     Log.i(TAG, "[CLIENT] Network changed; reconnecting to cloud")
-                    mqttClient.destroy()
+                    currentApi = null
                     connectInProgress = false
                 }
                 tryCloudFallback()
@@ -384,29 +324,6 @@ class SyncEngine(
     private fun isConnecting(): Boolean {
         val s = _state.value
         return s is SyncState.Connecting || s is SyncState.Discovering || connectInProgress
-    }
-
-    /**
-     * Client only: periodically retry LAN discovery when we're on Wi-Fi but not connected.
-     * Handles the case where the client is installed/first run while the server is offline;
-     * when the server comes back online later, we will discover it within one retry interval.
-     */
-    private fun startLanDiscoveryRetryLoop() {
-        if (deviceRole != DeviceRole.CLIENT) return
-
-        lanDiscoveryRetryJob?.cancel()
-        lanDiscoveryRetryJob = scope.launch {
-            while (true) {
-                delay(LAN_DISCOVERY_RETRY_INTERVAL_MS)
-                val network = networkMonitor.networkState.value
-                val state = _state.value
-                // Only retry when we have LAN but are not connected and not currently connecting
-                if (network.canReachLan && !isActivelyConnected() && !isConnecting()) {
-                    Log.i(TAG, "[CLIENT] LAN discovery retry (server may have come online)")
-                    startLanDiscovery()
-                }
-            }
-        }
     }
 
     // ── LAN Discovery (Client only) ─────────────────────────────────────
@@ -439,64 +356,117 @@ class SyncEngine(
                         Log.d(TAG, "Ignoring extra broker ${broker.host}:${broker.port} (already connecting/connected)")
                         return@collect
                     }
-                    Log.i(TAG, "Broker discovered: ${broker.host}:${broker.port} (${broker.serviceName})")
+                    Log.i(TAG, "Server discovered: ${broker.host}:${broker.port} (${broker.serviceName})")
                     discoveryManager.stopDiscovery()
-                    connectToBroker(broker)
+                    connectToServer(broker)
                 }
             }
         }
 
-        // If no broker found within timeout, try cloud fallback
-        cloudFallbackJob?.cancel()
-        cloudFallbackJob = scope.launch {
-            delay(CLOUD_FALLBACK_DELAY_MS)
-            if (_state.value is SyncState.Discovering) {
-                Log.i(TAG, "LAN discovery timed out; trying cloud fallback")
-                discoveryManager.stopDiscovery()
-                tryCloudFallback()
+        // If no broker is found, user can use Try Again or Manual IP from UI.
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // CLIENT ACTIONS
+    // ══════════════════════════════════════════════════════════════════════
+
+    /**
+     * One-shot client action: send the value to server and receive success/failure.
+     */
+    suspend fun sendSimpleValue(value: String): Boolean {
+        val api = currentApi
+        if (api == null) {
+            _clientRequestStatus.value = "Not connected to server"
+            return false
+        }
+        return try {
+            val response = withContext(Dispatchers.IO) {
+                api.postSimpleValue(
+                    SimpleValueRequest(
+                        deviceId = config.deviceId,
+                        value = value
+                    )
+                )
             }
+            val body = response.body()
+            val ok = response.isSuccessful && body?.success == true
+            _clientRequestStatus.value = if (ok) {
+                "Success: ${body?.storedValue ?: value}"
+            } else {
+                "Failed: HTTP ${response.code()}"
+            }
+            ok
+        } catch (e: Exception) {
+            _clientRequestStatus.value = "Failed: ${e.message ?: "error"}"
+            false
         }
     }
 
-    // ══════════════════════════════════════════════════════════════════════
-    // SHARED (both server and client)
-    // ══════════════════════════════════════════════════════════════════════
+    /**
+     * Single mDNS rediscovery attempt for CLIENT mode.
+     * Returns true if a server is discovered and connect flow is triggered.
+     */
+    suspend fun tryRediscoverServerViaMdns(timeoutMs: Long = 7_000L): Boolean {
+        if (deviceRole != DeviceRole.CLIENT) return false
+        return try {
+            discoveryManager.stopDiscovery()
+            discoveryManager.resetBrokerFound()
+            delay(300)
+            discoveryManager.startDiscovery()
 
-    // ── Public API: Enqueue data for sync ───────────────────────────────
+            val broker = withTimeoutOrNull(timeoutMs) {
+                discoveryManager.brokerFound.filterNotNull().first()
+            }
+            discoveryManager.stopDiscovery()
 
-    suspend fun enqueueMessage(
-        topic: String,
-        payload: String,
-        qos: Int = 1,
-        retain: Boolean = false
-    ): String {
-        val messageId = outboxRepository.enqueue(topic, payload, qos, retain)
-        Log.d(TAG, "Enqueued message $messageId to $topic")
-        outboxProcessor.notifyNewMessage()
-        return messageId
+            if (broker != null) {
+                connectToServer(broker)
+                _clientRequestStatus.value = "Reconnected via mDNS"
+                true
+            } else {
+                false
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "mDNS rediscovery attempt failed", e)
+            false
+        }
     }
 
-    suspend fun publishOrder(orderJson: String): String {
-        return enqueueMessage(
-            topic = topicManager.ordersTopic(),
-            payload = orderJson,
-            qos = 2
-        )
+    /**
+     * Manual connection fallback using entered IP/port.
+     * Returns true only if API probe succeeds.
+     */
+    suspend fun connectToManualServer(ip: String, port: Int = 8080): Boolean {
+        return try {
+            val broker = BrokerInfo(
+                host = ip.trim(),
+                port = port,
+                serviceName = "manual-ip",
+                isLocal = true,
+                useTls = false
+            )
+            val api = SyncApiClient.create(broker)
+            val probe = withContext(Dispatchers.IO) { api.getInbox(config.deviceId) }
+            if (!probe.isSuccessful) {
+                _clientRequestStatus.value = "Manual IP failed: HTTP ${probe.code()}"
+                return false
+            }
+            currentApi = api
+            lastConnectedBroker = broker
+            _state.value = SyncState.Connected(broker)
+            _clientRequestStatus.value = "Connected via manual IP"
+            true
+        } catch (e: Exception) {
+            _clientRequestStatus.value = "Manual IP failed: ${e.message ?: "error"}"
+            false
+        }
     }
 
-    suspend fun publishInventoryUpdate(inventoryJson: String): String {
-        return enqueueMessage(
-            topic = topicManager.inventoryTopic(),
-            payload = inventoryJson,
-            qos = 2
-        )
-    }
+    // ── HTTP connection ─────────────────────────────────────────────────
 
-    // ── MQTT Connection ─────────────────────────────────────────────────
-
-    private fun connectToBroker(broker: BrokerInfo) {
+    private fun connectToServer(broker: BrokerInfo) {
         if (connectInProgress) {
-            Log.w(TAG, "Connection already in progress; ignoring duplicate connect request")
+            Log.w(TAG, "Connection already in progress; ignoring")
             return
         }
 
@@ -505,27 +475,17 @@ class SyncEngine(
             _state.value = SyncState.Connecting(broker)
 
             try {
-                // Tear down any existing stale connection first
-                try {
-                    mqttClient.destroy()
-                } catch (e: Exception) {
-                    Log.d(TAG, "Cleanup before connect: ${e.message}")
-                }
-
-                mqttClient.setMessageListener(createMqttListener())
-                mqttClient.connect(broker)
-                mqttClient.subscribe(topicManager.getSubscriptionTopics())
-
+                currentApi = null
+                val api = SyncApiClient.create(broker)
+                currentApi = api
                 lastConnectedBroker = broker
                 _state.value = SyncState.Connected(broker)
+                _clientRequestStatus.value = "Connected"
 
-                outboxProcessor.startProcessing()
-                startHeartbeat()
-                publishPresence("online")
-
-                Log.i(TAG, "Fully connected and syncing via ${if (broker.isLocal) "LAN" else "Cloud"}")
+                Log.i(TAG, "Connected to server via ${if (broker.isLocal) "LAN" else "Cloud"}")
             } catch (e: Exception) {
                 Log.e(TAG, "Connection failed", e)
+                currentApi = null
                 _state.value = SyncState.Error(e.message ?: "Connection failed", 5)
                 scheduleReconnect()
             } finally {
@@ -537,30 +497,32 @@ class SyncEngine(
     // ── Cloud Fallback (Client only) ────────────────────────────────────
 
     private fun tryCloudFallback() {
-        if (config.cloudBrokerUrl.isBlank()) {
-            Log.w(TAG, "No cloud broker URL configured; staying offline")
+        if (config.cloudServerUrl.isBlank()) {
+            Log.w(TAG, "No cloud server URL configured; staying offline")
             _state.value = SyncState.Offline
             return
         }
+        if (isActivelyConnected() || isConnecting()) return
 
-        if (isActivelyConnected() || isConnecting()) {
-            return
-        }
-
+        val url = config.cloudServerUrl.trimEnd('/')
+        val (host, port) = parseHostPort(url, 8080)
         val cloudBroker = BrokerInfo(
-            host = config.cloudBrokerUrl,
-            port = config.cloudBrokerPort,
-            serviceName = "cloud-broker",
+            host = host,
+            port = port,
+            serviceName = "cloud-server",
             isLocal = false,
-            useTls = true,
-            useWebSocket = true
+            useTls = url.startsWith("https")
         )
-        connectToBroker(cloudBroker)
+        connectToServer(cloudBroker)
     }
 
-    private fun cancelCloudFallback() {
-        cloudFallbackJob?.cancel()
-        cloudFallbackJob = null
+    private fun parseHostPort(url: String, defaultPort: Int): Pair<String, Int> {
+        return try {
+            val u = java.net.URL(if (url.contains("://")) url else "http://$url")
+            Pair(u.host, if (u.port > 0) u.port else defaultPort)
+        } catch (_: Exception) {
+            Pair(url, defaultPort)
+        }
     }
 
     // ── Offline handling ────────────────────────────────────────────────
@@ -574,18 +536,15 @@ class SyncEngine(
         reconnectJob?.cancel()
         reconnectJob = null
 
-        heartbeatJob?.cancel()
-        outboxProcessor.stopProcessing()
-
         // Stop discovery if in progress
         discoveryObserverJob?.cancel()
         discoveryObserverJob = null
         discoveryManager.stopDiscovery()
         discoveryManager.resetBrokerFound()
 
-        // Tear down MQTT connection
+        currentApi = null
         connectInProgress = false
-        mqttClient.destroy()
+        _clientRequestStatus.value = "Offline"
 
         _state.value = SyncState.Offline
     }
@@ -607,15 +566,14 @@ class SyncEngine(
             }
 
             if (deviceRole == DeviceRole.SERVER) {
-                // Server always reconnects to localhost
                 val localBroker = BrokerInfo(
                     host = "127.0.0.1",
-                    port = EmbeddedBrokerManager.BROKER_PORT,
-                    serviceName = "local-embedded-broker",
+                    port = EmbeddedHttpServer.DEFAULT_PORT,
+                    serviceName = "local-http-server",
                     isLocal = true,
                     useTls = false
                 )
-                connectToBroker(localBroker)
+                connectToServer(localBroker)
             } else {
                 val network = networkMonitor.networkState.value
                 when {
@@ -627,212 +585,5 @@ class SyncEngine(
         }
     }
 
-    // ── MQTT Message handling ───────────────────────────────────────────
-
-    private fun createMqttListener(): PosMqttClient.MessageListener {
-        return object : PosMqttClient.MessageListener {
-
-            override fun onMessageReceived(topic: String, message: MqttMessage) {
-                scope.launch {
-                    handleIncomingMessage(topic, message)
-                }
-            }
-
-            override fun onConnectionLost(cause: Throwable?) {
-                Log.w(TAG, "MQTT connection lost", cause)
-                outboxProcessor.stopProcessing()
-                heartbeatJob?.cancel()
-                connectInProgress = false
-
-                // Only attempt reconnect if we're not already offline
-                if (_state.value !is SyncState.Offline) {
-                    _state.value = SyncState.Error("Connection lost", 3)
-                    scheduleReconnect()
-                }
-            }
-
-            override fun onDeliveryComplete(token: IMqttDeliveryToken?) {
-                // Handled by OutboxProcessor via publish() return
-            }
-
-            override fun onReconnected() {
-                // If autoReconnect is disabled, we should handle reconnection via scheduleReconnect() only.
-                // However, Paho may still call this in some edge cases (e.g., internal reconnect attempts).
-                // We handle it defensively but log a warning.
-                if (!config.autoReconnect) {
-                    Log.w(TAG, "onReconnected() called but autoReconnect=false; this shouldn't happen. Ignoring and letting scheduleReconnect() handle it.")
-                    // Don't try to re-subscribe here - let connectionLost -> scheduleReconnect() handle it properly
-                    return
-                }
-                
-                Log.i(TAG, "onReconnected() called; re-subscribing and resuming outbox")
-                connectInProgress = false
-                scope.launch {
-                    // Longer delay to let unstable connections settle and any late connectionLost events fire
-                    delay(500)
-                    
-                    // Check connection state multiple times with retries
-                    var retries = 3
-                    var connected = false
-                    while (retries > 0 && !connected) {
-                        if (mqttClient.isConnected()) {
-                            connected = true
-                            break
-                        }
-                        Log.d(TAG, "Connection check failed, retrying... ($retries left)")
-                        delay(200)
-                        retries--
-                    }
-                    
-                    if (!connected) {
-                        Log.w(TAG, "Client not connected after reconnect attempts; scheduling full reconnect")
-                        scheduleReconnect()
-                        return@launch
-                    }
-                    
-                    // Connection is stable, try to subscribe
-                    try {
-                        mqttClient.subscribe(topicManager.getSubscriptionTopics())
-                        // Double-check connection is still alive after subscribe
-                        if (!mqttClient.isConnected()) {
-                            Log.w(TAG, "Connection dropped during subscribe; scheduling reconnect")
-                            scheduleReconnect()
-                            return@launch
-                        }
-                        
-                        val broker = lastConnectedBroker ?: BrokerInfo(
-                            host = "reconnected",
-                            port = 0,
-                            serviceName = "auto-reconnect",
-                            isLocal = deviceRole == DeviceRole.SERVER
-                        )
-                        _state.value = SyncState.Connected(broker)
-                        outboxProcessor.startProcessing()
-                        startHeartbeat()
-                        Log.i(TAG, "Re-subscribe and resume complete via ${if (broker.isLocal) "LAN" else "Cloud"}")
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Error re-subscribing after reconnect: ${e.message}", e)
-                        // Don't set Connected state if subscribe failed
-                        scheduleReconnect()
-                    }
-                }
-            }
-        }
-    }
-
-    private suspend fun handleIncomingMessage(topic: String, message: MqttMessage) {
-        val payloadStr = String(message.payload, Charsets.UTF_8)
-        val category = topicManager.extractCategory(topic)
-        val senderDeviceId = topicManager.extractDeviceId(topic)
-
-        Log.d(TAG, "Incoming [$category] from $senderDeviceId: ${payloadStr.take(100)}")
-
-        // Skip messages from ourselves
-        if (senderDeviceId == config.deviceId) return
-
-        val messageId = extractMessageId(payloadStr) ?: return
-
-        val isNew = inboxRepository.receiveIfNew(
-            messageId = messageId,
-            topic = topic,
-            payload = payloadStr,
-            qos = message.qos
-        )
-
-        if (!isNew) {
-            Log.d(TAG, "Duplicate message $messageId ignored")
-            return
-        }
-
-        when (category) {
-            "orders" -> handleOrderMessage(payloadStr, messageId)
-            "inventory" -> handleInventoryMessage(payloadStr, messageId)
-            "ack" -> handleAckMessage(payloadStr, messageId)
-            "config" -> handleConfigMessage(payloadStr, messageId)
-            "heartbeat" -> { /* Presence only */ }
-        }
-
-        inboxRepository.markProcessed(messageId)
-    }
-
-    private fun extractMessageId(payload: String): String? {
-        return try {
-            val json = gson.fromJson(payload, JsonObject::class.java)
-            json.get("messageId")?.asString
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to extract messageId from payload", e)
-            null
-        }
-    }
-
-    private suspend fun handleOrderMessage(payload: String, messageId: String) {
-        Log.i(TAG, "Processing order: $messageId")
-    }
-
-    private suspend fun handleInventoryMessage(payload: String, messageId: String) {
-        Log.i(TAG, "Processing inventory update: $messageId")
-    }
-
-    private suspend fun handleAckMessage(payload: String, messageId: String) {
-        try {
-            val json = gson.fromJson(payload, JsonObject::class.java)
-            val ackedMessageId = json.get("ackedMessageId")?.asString ?: return
-            outboxRepository.markSynced(ackedMessageId)
-            Log.i(TAG, "App-level ACK received for $ackedMessageId")
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to process ACK", e)
-        }
-    }
-
-    private suspend fun handleConfigMessage(payload: String, messageId: String) {
-        Log.i(TAG, "Config update received: $messageId")
-    }
-
-    // ── Heartbeat ───────────────────────────────────────────────────────
-
-    private fun startHeartbeat() {
-        heartbeatJob?.cancel()
-        heartbeatJob = scope.launch {
-            while (true) {
-                try {
-                    publishPresence("online")
-                } catch (e: Exception) {
-                    Log.w(TAG, "Heartbeat failed", e)
-                }
-                delay(HEARTBEAT_INTERVAL_MS)
-            }
-        }
-    }
-
-    private suspend fun publishPresence(status: String) {
-        if (!mqttClient.isConnected()) return
-        val payload = """{"messageId":"hb-${System.currentTimeMillis()}","device":"${config.deviceId}","role":"${deviceRole.name}","status":"$status","ts":${System.currentTimeMillis()}}"""
-        try {
-            mqttClient.publish(
-                topic = topicManager.heartbeatTopic(),
-                payload = payload.toByteArray(),
-                qos = 0,
-                retain = true
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "Presence publish failed", e)
-        }
-    }
-
-    // ── Maintenance ─────────────────────────────────────────────────────
-
-    private fun startPurgeJob() {
-        purgeJob = scope.launch {
-            while (true) {
-                delay(PURGE_INTERVAL_MS)
-                try {
-                    outboxRepository.purgeOlderThan()
-                    inboxRepository.purgeOlderThan()
-                    Log.d(TAG, "Purged old synced/processed messages")
-                } catch (e: Exception) {
-                    Log.w(TAG, "Purge failed", e)
-                }
-            }
-        }
-    }
+    // No periodic polling/heartbeat/queue loops in simple mode.
 }

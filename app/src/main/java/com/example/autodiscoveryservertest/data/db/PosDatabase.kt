@@ -4,22 +4,17 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
-import androidx.room.TypeConverters
-import com.example.autodiscoveryservertest.data.dao.InboxDao
-import com.example.autodiscoveryservertest.data.dao.OutboxDao
-import com.example.autodiscoveryservertest.data.entity.InboxMessage
-import com.example.autodiscoveryservertest.data.entity.OutboxMessage
+import com.example.autodiscoveryservertest.data.dao.RelayDao
+import com.example.autodiscoveryservertest.data.entity.RelayMessage
 
 @Database(
-    entities = [OutboxMessage::class, InboxMessage::class],
-    version = 1,
+    entities = [RelayMessage::class],
+    version = 2,
     exportSchema = false
 )
-@TypeConverters(Converters::class)
 abstract class PosDatabase : RoomDatabase() {
 
-    abstract fun outboxDao(): OutboxDao
-    abstract fun inboxDao(): InboxDao
+    abstract fun relayDao(): RelayDao
 
     companion object {
         @Volatile

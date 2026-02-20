@@ -6,7 +6,7 @@ import android.provider.Settings
 import android.util.Log
 import com.example.autodiscoveryservertest.config.DeviceRole
 import com.example.autodiscoveryservertest.config.RoleManager
-import com.example.autodiscoveryservertest.mqtt.MqttConfig
+import com.example.autodiscoveryservertest.config.SyncConfig
 import com.example.autodiscoveryservertest.security.KeyStoreManager
 import com.example.autodiscoveryservertest.sync.SyncEngine
 import com.example.autodiscoveryservertest.sync.SyncForegroundService
@@ -29,8 +29,7 @@ class PosApplication : Application() {
 
         // ── Configuration ───────────────────────────────────────────────
         private const val STORE_ID = "store1"
-        private const val CLOUD_BROKER_URL = "" // e.g. "broker.example.com"
-        private const val CLOUD_BROKER_PORT = 8883
+        private const val CLOUD_SERVER_URL = "" // e.g. "http://sync.example.com:8080"
     }
 
     lateinit var roleManager: RoleManager
@@ -45,51 +44,47 @@ class PosApplication : Application() {
 
         roleManager = RoleManager(this)
 
-        // If role was already chosen, initialize immediately
+        // If sync code and role were already set, initialize immediately
+        val savedSyncCode = roleManager.getSyncCode()
         val savedRole = roleManager.getRole()
-        if (savedRole != null) {
-            initializeSyncEngine(savedRole)
+        if (!savedSyncCode.isNullOrBlank() && savedRole != null) {
+            initializeSyncEngine(savedRole, savedSyncCode)
         } else {
-            Log.i(TAG, "No role set — waiting for user selection")
+            Log.i(TAG, "No sync code or role set — waiting for user input")
         }
     }
 
     /**
-     * Called after the user picks a role (first launch) or automatically
-     * on subsequent launches. Creates the [SyncEngine], starts it, and
-     * launches the foreground service.
+     * Called after the user enters sync code and picks a role (first launch) or automatically
+     * on subsequent launches. Creates the [SyncEngine], starts it, and launches the foreground service.
+     * Only devices with the same sync code discover each other (service type _possync_{hash}._tcp).
      */
-    fun initializeSyncEngine(role: DeviceRole) {
+    fun initializeSyncEngine(role: DeviceRole, syncCode: String) {
         if (syncEngine != null) {
             Log.w(TAG, "SyncEngine already initialized")
             return
         }
 
         roleManager.setRole(role)
+        roleManager.setSyncCode(syncCode)
 
         val keyStoreManager = KeyStoreManager(this)
         val deviceId = keyStoreManager.getDeviceId()
         val deviceName = getDeviceName()
 
-        val config = MqttConfig(
-            clientId = "pos-$deviceId",
-            storeId = STORE_ID,
+        val config = SyncConfig(
             deviceId = deviceId,
+            storeId = STORE_ID,
             deviceName = deviceName,
-            cloudBrokerUrl = CLOUD_BROKER_URL,
-            cloudBrokerPort = CLOUD_BROKER_PORT,
-            useTls = role == DeviceRole.CLIENT, // Clients use TLS; server connects to localhost
-            useMtls = false,
-            cleanSession = false,
-            autoReconnect = false // Use single reconnection path via scheduleReconnect() to avoid race with connectionLost
+            cloudServerUrl = CLOUD_SERVER_URL
         )
 
-        syncEngine = SyncEngine(context = this, config = config, deviceRole = role)
+        syncEngine = SyncEngine(context = this, config = config, deviceRole = role, syncCode = syncCode)
         syncEngine?.start()
 
         SyncForegroundService.start(this)
 
-        Log.i(TAG, "POS Application started (role=$role, device=$deviceId, name=$deviceName, store=$STORE_ID)")
+        Log.i(TAG, "POS Application started (role=$role, syncCode=$syncCode, device=$deviceId, name=$deviceName, store=$STORE_ID)")
     }
 
     private fun getDeviceName(): String {

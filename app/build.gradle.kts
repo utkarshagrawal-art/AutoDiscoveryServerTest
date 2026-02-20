@@ -66,14 +66,14 @@ dependencies {
     implementation(libs.room.ktx)
     ksp(libs.room.compiler)
 
-    // MQTT (Eclipse Paho - transport layer)
-    implementation(libs.paho.mqtt)
-
-    // Embedded MQTT Broker (Moquette - for server-role devices)
-    implementation(libs.moquette.broker) {
-        exclude(group = "org.slf4j", module = "slf4j-log4j12")
-    }
-    implementation(libs.slf4j.simple)
+    // HTTP: Ktor server (embedded), Retrofit client
+    implementation(libs.ktor.server.core)
+    implementation(libs.ktor.server.cio)
+    implementation(libs.ktor.server.content.negotiation)
+    implementation(libs.ktor.serialization.gson)
+    implementation(libs.retrofit)
+    implementation(libs.retrofit.converter.gson)
+    implementation(libs.okhttp)
 
     // JSON serialization
     implementation(libs.gson)
