@@ -79,6 +79,8 @@ class SyncEngine(
 
     @Volatile
     private var connectInProgress = false
+    @Volatile
+    private var appActive = true
 
     private var lastConnectedBroker: BrokerInfo? = null
     val serverStoredCount = relayDao.countAllFlow()
@@ -86,6 +88,28 @@ class SyncEngine(
 
     private val _clientRequestStatus = MutableStateFlow("Idle")
     val clientRequestStatus: StateFlow<String> = _clientRequestStatus.asStateFlow()
+
+    /**
+     * Client discovery is allowed only while app is active.
+     * When app goes inactive, discovery is stopped immediately.
+     */
+    fun setAppActive(isActive: Boolean) {
+        appActive = isActive
+        if (deviceRole != DeviceRole.CLIENT) return
+
+        if (!isActive) {
+            discoveryManager.stopDiscovery()
+            return
+        }
+
+        // App became active again: if we have LAN and are not connected, resume discovery.
+        scope.launch {
+            val network = networkMonitor.networkState.value
+            if (network.canReachLan && !isActivelyConnected() && !isConnecting()) {
+                startLanDiscovery()
+            }
+        }
+    }
 
     // ── Lifecycle ───────────────────────────────────────────────────────
 
@@ -269,7 +293,7 @@ class SyncEngine(
      * Client monitors network changes and reacts:
      * - Wi-Fi available → discover broker via mDNS → connect
      * - Wi-Fi lost → go offline, queue locally
-     * - No LAN but internet → cloud fallback
+     * - No LAN → offline
      *
      * Uses debounce to prevent rapid-fire reconnection attempts when
      * Android emits multiple callbacks during a single Wi-Fi event.
@@ -288,6 +312,11 @@ class SyncEngine(
     }
 
     private suspend fun handleClientNetworkChange(networkState: NetworkState) {
+        if (!appActive) {
+            // Respect product requirement: client rediscovery only while app is active.
+            return
+        }
+
         when {
             !networkState.isConnected -> {
                 goOffline()
@@ -297,20 +326,33 @@ class SyncEngine(
                 // because the old connection might be to a different network's broker IP
                 if (isActivelyConnected()) {
                     Log.i(TAG, "[CLIENT] Network changed; disconnecting and rediscovering")
-                    currentApi = null
-                    connectInProgress = false
+                    invalidateConnectionForReconnect("LAN network change")
                     discoveryManager.resetBrokerFound()
                 }
                 startLanDiscovery()
             }
-            networkState.canReachCloud -> {
-                if (isActivelyConnected()) {
-                    Log.i(TAG, "[CLIENT] Network changed; reconnecting to cloud")
-                    currentApi = null
-                    connectInProgress = false
-                }
-                tryCloudFallback()
+            else -> {
+                Log.i(TAG, "[CLIENT] LAN unavailable; staying offline")
+                goOffline()
             }
+        }
+    }
+
+    /**
+     * Keeps transport fields and state consistent when we intentionally drop the active API.
+     * Without this, state may remain Connected while currentApi is null.
+     */
+    private fun invalidateConnectionForReconnect(reason: String) {
+        Log.w(
+            TAG,
+            "[CLIENT] invalidateConnectionForReconnect: reason=$reason, state=${_state.value}, " +
+                "broker=${lastConnectedBroker?.host}:${lastConnectedBroker?.port}"
+        )
+        currentApi = null
+        connectInProgress = false
+        val currentState = _state.value
+        if (currentState is SyncState.Connected || currentState is SyncState.Syncing) {
+            _state.value = SyncState.Idle
         }
     }
 
@@ -374,12 +416,37 @@ class SyncEngine(
      * One-shot client action: send the value to server and receive success/failure.
      */
     suspend fun sendSimpleValue(value: String): Boolean {
+        val stateAtSendStart = _state.value
+        val brokerAtSendStart = lastConnectedBroker
+        Log.i(
+            TAG,
+            "[CLIENT] sendSimpleValue requested: valueLen=${value.length}, state=$stateAtSendStart, " +
+                "connectInProgress=$connectInProgress, broker=${brokerAtSendStart?.host}:${brokerAtSendStart?.port}"
+        )
         val api = currentApi
         if (api == null) {
+            Log.w(
+                TAG,
+                "[CLIENT] sendSimpleValue aborted: currentApi=null, state=${_state.value}, " +
+                    "connectInProgress=$connectInProgress"
+            )
+            if (deviceRole == DeviceRole.CLIENT) {
+                val currentState = _state.value
+                if (currentState is SyncState.Connected || currentState is SyncState.Syncing) {
+                    Log.w(TAG, "[CLIENT] API is null while state is $currentState; triggering self-heal reconnect")
+                    invalidateConnectionForReconnect("API null during sendSimpleValue")
+                    val network = networkMonitor.networkState.value
+                    when {
+                        network.canReachLan -> startLanDiscovery()
+                        else -> goOffline()
+                    }
+                }
+            }
             _clientRequestStatus.value = "Not connected to server"
             return false
         }
         return try {
+            val startedAtMs = System.currentTimeMillis()
             val response = withContext(Dispatchers.IO) {
                 api.postSimpleValue(
                     SimpleValueRequest(
@@ -388,8 +455,14 @@ class SyncEngine(
                     )
                 )
             }
+            val elapsedMs = System.currentTimeMillis() - startedAtMs
             val body = response.body()
             val ok = response.isSuccessful && body?.success == true
+            Log.i(
+                TAG,
+                "[CLIENT] sendSimpleValue response: ok=$ok, http=${response.code()}, " +
+                    "elapsedMs=$elapsedMs, bodySuccess=${body?.success}, bodyMessage=${body?.message}"
+            )
             _clientRequestStatus.value = if (ok) {
                 "Success: ${body?.storedValue ?: value}"
             } else {
@@ -397,6 +470,12 @@ class SyncEngine(
             }
             ok
         } catch (e: Exception) {
+            Log.e(
+                TAG,
+                "[CLIENT] sendSimpleValue exception: state=${_state.value}, " +
+                    "connectInProgress=$connectInProgress, broker=${lastConnectedBroker?.host}:${lastConnectedBroker?.port}",
+                e
+            )
             _clientRequestStatus.value = "Failed: ${e.message ?: "error"}"
             false
         }
@@ -408,6 +487,7 @@ class SyncEngine(
      */
     suspend fun tryRediscoverServerViaMdns(timeoutMs: Long = 7_000L): Boolean {
         if (deviceRole != DeviceRole.CLIENT) return false
+        if (!appActive) return false
         return try {
             discoveryManager.stopDiscovery()
             discoveryManager.resetBrokerFound()
@@ -465,6 +545,11 @@ class SyncEngine(
     // ── HTTP connection ─────────────────────────────────────────────────
 
     private fun connectToServer(broker: BrokerInfo) {
+        Log.i(
+            TAG,
+            "connectToServer requested: host=${broker.host}, port=${broker.port}, " +
+                "isLocal=${broker.isLocal}, state=${_state.value}, connectInProgress=$connectInProgress"
+        )
         if (connectInProgress) {
             Log.w(TAG, "Connection already in progress; ignoring")
             return
@@ -476,6 +561,7 @@ class SyncEngine(
 
             try {
                 currentApi = null
+                Log.d(TAG, "Creating SyncApi for ${broker.host}:${broker.port}")
                 val api = SyncApiClient.create(broker)
                 currentApi = api
                 lastConnectedBroker = broker
@@ -491,37 +577,6 @@ class SyncEngine(
             } finally {
                 connectInProgress = false
             }
-        }
-    }
-
-    // ── Cloud Fallback (Client only) ────────────────────────────────────
-
-    private fun tryCloudFallback() {
-        if (config.cloudServerUrl.isBlank()) {
-            Log.w(TAG, "No cloud server URL configured; staying offline")
-            _state.value = SyncState.Offline
-            return
-        }
-        if (isActivelyConnected() || isConnecting()) return
-
-        val url = config.cloudServerUrl.trimEnd('/')
-        val (host, port) = parseHostPort(url, 8080)
-        val cloudBroker = BrokerInfo(
-            host = host,
-            port = port,
-            serviceName = "cloud-server",
-            isLocal = false,
-            useTls = url.startsWith("https")
-        )
-        connectToServer(cloudBroker)
-    }
-
-    private fun parseHostPort(url: String, defaultPort: Int): Pair<String, Int> {
-        return try {
-            val u = java.net.URL(if (url.contains("://")) url else "http://$url")
-            Pair(u.host, if (u.port > 0) u.port else defaultPort)
-        } catch (_: Exception) {
-            Pair(url, defaultPort)
         }
     }
 
@@ -552,8 +607,10 @@ class SyncEngine(
     // ── Reconnection ────────────────────────────────────────────────────
 
     private fun scheduleReconnect() {
+        Log.i(TAG, "scheduleReconnect() called: currentState=${_state.value}, role=$deviceRole")
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
+            Log.d(TAG, "Reconnect job started; waiting ${RECONNECT_DELAY_MS}ms")
             delay(RECONNECT_DELAY_MS)
 
             // Don't reconnect if we've gone offline or are already connected
@@ -566,6 +623,7 @@ class SyncEngine(
             }
 
             if (deviceRole == DeviceRole.SERVER) {
+                Log.i(TAG, "Reconnect path=SERVER localhost")
                 val localBroker = BrokerInfo(
                     host = "127.0.0.1",
                     port = EmbeddedHttpServer.DEFAULT_PORT,
@@ -576,9 +634,9 @@ class SyncEngine(
                 connectToServer(localBroker)
             } else {
                 val network = networkMonitor.networkState.value
+                Log.i(TAG, "Reconnect path=CLIENT with network=$network")
                 when {
                     network.canReachLan -> startLanDiscovery()
-                    network.canReachCloud -> tryCloudFallback()
                     else -> goOffline()
                 }
             }

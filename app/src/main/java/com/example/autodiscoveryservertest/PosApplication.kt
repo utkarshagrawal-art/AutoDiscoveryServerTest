@@ -57,7 +57,8 @@ class PosApplication : Application() {
 
     /**
      * Called after the user enters sync code and picks a role (first launch) or automatically
-     * on subsequent launches. Creates the [SyncEngine], starts it, and launches the foreground service.
+     * on subsequent launches. Creates the [SyncEngine] and starts it.
+     * Foreground service is enabled only for SERVER role.
      * Only devices with the same sync code discover each other (service type _possync_{hash}._tcp).
      */
     fun initializeSyncEngine(role: DeviceRole, syncCode: String) {
@@ -83,7 +84,12 @@ class PosApplication : Application() {
         syncEngine = SyncEngine(context = this, config = config, deviceRole = role, syncCode = syncCode)
         syncEngine?.start()
 
-        SyncForegroundService.start(this)
+        if (role == DeviceRole.SERVER) {
+            SyncForegroundService.start(this)
+        } else {
+            // Explicitly ensure no FGS is running for client role.
+            SyncForegroundService.stop(this)
+        }
 
         Log.i(TAG, "POS Application started (role=$role, syncCode=$syncCode, device=$deviceId, name=$deviceName, store=$STORE_ID)")
     }
