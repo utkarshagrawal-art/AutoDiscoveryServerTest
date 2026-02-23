@@ -30,11 +30,6 @@ class RoleManager(context: Context) {
         prefs.edit().putString(KEY_SYNC_CODE, syncCode.trim()).apply()
     }
 
-    /** Clears the saved sync code. */
-    fun clearSyncCode() {
-        prefs.edit().remove(KEY_SYNC_CODE).apply()
-    }
-
     /** Returns the saved role, or null if no role has been selected yet. */
     fun getRole(): DeviceRole? {
         val value = prefs.getString(KEY_DEVICE_ROLE, null) ?: return null
@@ -50,13 +45,6 @@ class RoleManager(context: Context) {
         prefs.edit().putString(KEY_DEVICE_ROLE, role.name).apply()
     }
 
-    /** True if the user has already selected a role. */
-    fun isRoleSet(): Boolean = prefs.contains(KEY_DEVICE_ROLE)
-
-    /** Clears the saved role (for testing / reprovisioning). */
-    fun clearRole() {
-        prefs.edit().remove(KEY_DEVICE_ROLE).apply()
-    }
 
     /** Clears both sync code and role (full reset to show Sync Code screen again). */
     fun clearAll() {

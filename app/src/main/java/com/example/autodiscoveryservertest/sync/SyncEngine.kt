@@ -526,11 +526,6 @@ class SyncEngine(
                 useTls = false
             )
             val api = SyncApiClient.create(broker)
-            val probe = withContext(Dispatchers.IO) { api.getInbox(config.deviceId) }
-            if (!probe.isSuccessful) {
-                _clientRequestStatus.value = "Manual IP failed: HTTP ${probe.code()}"
-                return false
-            }
             currentApi = api
             lastConnectedBroker = broker
             _state.value = SyncState.Connected(broker)

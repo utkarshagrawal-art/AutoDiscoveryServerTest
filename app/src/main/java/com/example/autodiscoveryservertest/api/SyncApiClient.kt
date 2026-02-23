@@ -35,15 +35,4 @@ object SyncApiClient {
             .build()
             .create(SyncApi::class.java)
     }
-
-    /** Creates a SyncApi for a given base URL (e.g. "http://192.168.1.10:8080/"). */
-    fun create(baseUrl: String): SyncApi {
-        val normalized = if (baseUrl.endsWith("/")) baseUrl else "$baseUrl/"
-        return Retrofit.Builder()
-            .baseUrl(normalized)
-            .client(okHttp)
-            .addConverterFactory(GsonConverterFactory.create(gson))
-            .build()
-            .create(SyncApi::class.java)
-    }
 }

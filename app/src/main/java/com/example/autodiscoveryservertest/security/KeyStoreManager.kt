@@ -70,36 +70,6 @@ class KeyStoreManager(private val context: Context) {
         Log.i(TAG, "Device key-pair generated successfully")
     }
 
-    /** Retrieves the self-signed certificate from the Keystore entry. */
-    fun getDeviceCertificate(): X509Certificate? {
-        return try {
-            keyStore.getCertificate(DEVICE_KEY_ALIAS) as? X509Certificate
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to retrieve device certificate", e)
-            null
-        }
-    }
-
-    /** Returns the private key entry (for SSL context building). */
-    fun getPrivateKeyEntry(): KeyStore.PrivateKeyEntry? {
-        return try {
-            keyStore.getEntry(DEVICE_KEY_ALIAS, null) as? KeyStore.PrivateKeyEntry
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to retrieve private key entry", e)
-            null
-        }
-    }
-
-    /**
-     * Computes a short fingerprint of the device certificate for logging
-     * and ACL identification (NOT for security — use full cert chain for auth).
-     */
-    fun getDeviceFingerprint(): String {
-        val cert = getDeviceCertificate() ?: return "unknown"
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
-        val hash = digest.digest(cert.encoded)
-        return hash.take(8).joinToString("") { "%02x".format(it) }
-    }
 
     /**
      * Clears local device identity so next launch behaves like fresh install:

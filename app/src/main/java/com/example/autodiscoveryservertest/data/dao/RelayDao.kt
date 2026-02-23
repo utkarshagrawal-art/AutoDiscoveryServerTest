@@ -13,15 +13,6 @@ interface RelayDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertAll(messages: List<RelayMessage>)
 
-    /** Returns messages not sent by [excludeDeviceId] (inbox for that device). */
-    @Query(
-        """
-        SELECT * FROM relay_messages
-        WHERE senderDeviceId != :excludeDeviceId
-        ORDER BY createdAt ASC
-        """
-    )
-    suspend fun getInboxForDevice(excludeDeviceId: String): List<RelayMessage>
 
     @Query("DELETE FROM relay_messages WHERE createdAt < :before")
     suspend fun purgeOlderThan(before: Long)

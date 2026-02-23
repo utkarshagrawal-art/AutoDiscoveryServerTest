@@ -2,9 +2,6 @@ package com.example.autodiscoveryservertest.server
 
 import android.content.Context
 import android.util.Log
-import com.example.autodiscoveryservertest.api.InboxMessageDto
-import com.example.autodiscoveryservertest.api.InboxPullResponse
-import com.example.autodiscoveryservertest.api.OutboxPushRequest
 import com.example.autodiscoveryservertest.api.SimpleValueRequest
 import com.example.autodiscoveryservertest.api.SimpleValueResponse
 import com.example.autodiscoveryservertest.data.db.PosDatabase
@@ -53,40 +50,6 @@ class EmbeddedHttpServer(private val context: Context) {
                     gson()
                 }
                 routing {
-                    post("sync/outbox") {
-                        val request = call.receive<OutboxPushRequest>()
-                        withContext(Dispatchers.IO) {
-                            val messages = request.messages.map { dto ->
-                                RelayMessage(
-                                    messageId = dto.messageId,
-                                    topic = dto.topic,
-                                    payload = dto.payload,
-                                    qos = dto.qos,
-                                    senderDeviceId = request.deviceId
-                                )
-                            }
-                            relayDao.insertAll(messages)
-                        }
-                        call.respond(HttpStatusCode.OK)
-                    }
-                    get("sync/inbox") {
-                        val deviceId = call.request.queryParameters["deviceId"] ?: run {
-                            call.respond(HttpStatusCode.BadRequest, "deviceId required")
-                            return@get
-                        }
-                        val list = withContext(Dispatchers.IO) {
-                            relayDao.getInboxForDevice(deviceId).map { msg ->
-                                InboxMessageDto(
-                                    messageId = msg.messageId,
-                                    topic = msg.topic,
-                                    payload = msg.payload,
-                                    qos = msg.qos,
-                                    senderDeviceId = msg.senderDeviceId
-                                )
-                            }
-                        }
-                        call.respond(InboxPullResponse(messages = list))
-                    }
 
                     post("sync/simple") {
                         val request = call.receive<SimpleValueRequest>()
