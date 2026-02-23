@@ -29,6 +29,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -298,6 +299,7 @@ fun SyncDashboard(
     val latestServerMessage by syncEngine.serverLatestMessage.collectAsState(initial = null)
     val clientStatus by syncEngine.clientRequestStatus.collectAsState()
     var simpleValue by remember { mutableStateOf("") }
+    var isSending by remember { mutableStateOf(false) }
     var showServerDisconnectedDialog by remember { mutableStateOf(false) }
     var isRediscovering by remember { mutableStateOf(false) }
     var rediscoveryAttempt by remember { mutableStateOf(0) }
@@ -434,17 +436,40 @@ fun SyncDashboard(
             Button(
                 onClick = {
                     scope.launch {
-                        if (simpleValue.isNotBlank()) {
-                            val ok = syncEngine.sendSimpleValue(simpleValue.trim())
+                        val valueToSend = simpleValue.trim()
+                        if (valueToSend.isBlank() || isSending) return@launch
+
+                        isSending = true
+                        try {
+                            val ok = syncEngine.sendSimpleValue(valueToSend)
                             if (!ok) {
                                 startRediscovery()
                             }
+                        } finally {
+                            isSending = false
                         }
                     }
                 },
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !isSending && simpleValue.isNotBlank()
             ) {
-                Text("Send to Server")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (isSending) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Sending...")
+                    } else {
+                        Text("Send to Server")
+                    }
+                }
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(
