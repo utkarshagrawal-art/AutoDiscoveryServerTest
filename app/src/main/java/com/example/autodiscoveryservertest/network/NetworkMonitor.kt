@@ -19,7 +19,9 @@ data class NetworkState(
     /** Connected via Wi-Fi (LAN broker reachable). */
     val isWifi: Boolean = false,
     /** Network has validated internet access (cloud fallback possible). */
-    val hasInternet: Boolean = false
+    val hasInternet: Boolean = false,
+    /** Stable token for currently active network; changes when Wi-Fi network changes. */
+    val activeNetworkId: String? = null
 ) {
     /** LAN broker is potentially reachable. */
     val canReachLan: Boolean get() = isConnected && isWifi
@@ -116,12 +118,13 @@ class NetworkMonitor(context: Context) {
         val caps = activeNetwork?.let { connectivityManager.getNetworkCapabilities(it) }
 
         return if (caps == null) {
-            NetworkState(isConnected = false, isWifi = false, hasInternet = false)
+            NetworkState(isConnected = false, isWifi = false, hasInternet = false, activeNetworkId = null)
         } else {
             NetworkState(
                 isConnected = true,
                 isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
-                hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                activeNetworkId = activeNetwork?.toString()
             )
         }
     }

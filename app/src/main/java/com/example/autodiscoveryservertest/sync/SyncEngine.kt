@@ -83,6 +83,7 @@ class SyncEngine(
     private var appActive = true
 
     private var lastConnectedBroker: BrokerInfo? = null
+    private var lastLanNetworkId: String? = null
     val serverStoredCount = relayDao.countAllFlow()
     val serverLatestMessage = relayDao.latestMessageFlow()
 
@@ -205,20 +206,27 @@ class SyncEngine(
         networkObserverJob = scope.launch {
             var wasWifiAvailable = networkMonitor.networkState.value.isWifi
             var wasConnected = networkMonitor.networkState.value.isConnected
+            var wasNetworkId = networkMonitor.networkState.value.activeNetworkId
 
             networkMonitor.networkState
                 .debounce(NETWORK_DEBOUNCE_MS)
                 .distinctUntilChanged()
                 .collectLatest { networkState ->
-                    Log.d(TAG, "[SERVER] Network state (debounced): wifi=${networkState.isWifi}, connected=${networkState.isConnected}, wasWifi=$wasWifiAvailable, wasConnected=$wasConnected")
+                    Log.d(
+                        TAG,
+                        "[SERVER] Network state (debounced): wifi=${networkState.isWifi}, connected=${networkState.isConnected}, " +
+                            "networkId=${networkState.activeNetworkId}, wasWifi=$wasWifiAvailable, wasConnected=$wasConnected, wasNetworkId=$wasNetworkId"
+                    )
 
                     val isWifiNow = networkState.isWifi
                     val isConnectedNow = networkState.isConnected
+                    val networkIdNow = networkState.activeNetworkId
                     
                     // Detect network changes: Wi-Fi state changed OR connection state changed
                     val wifiChanged = isWifiNow != wasWifiAvailable
                     val connectionChanged = isConnectedNow != wasConnected
-                    val networkSwitched = wifiChanged || (connectionChanged && isWifiNow && wasWifiAvailable)
+                    val networkIdChanged = networkIdNow != wasNetworkId
+                    val networkSwitched = wifiChanged || (connectionChanged && isWifiNow && wasWifiAvailable) || (networkIdChanged && isWifiNow)
 
                     if (networkSwitched && isWifiNow) {
                         // Wi-Fi network changed or came back — always re-register mDNS (handles network switches)
@@ -243,6 +251,7 @@ class SyncEngine(
                     
                     wasWifiAvailable = isWifiNow
                     wasConnected = isConnectedNow
+                    wasNetworkId = networkIdNow
                 }
         }
     }
@@ -322,17 +331,21 @@ class SyncEngine(
                 goOffline()
             }
             networkState.canReachLan -> {
+                val networkId = networkState.activeNetworkId
+                val lanNetworkSwitched = networkId != null && networkId != lastLanNetworkId
                 // When Wi-Fi becomes available (including network switches), always force reconnection
                 // because the old connection might be to a different network's broker IP
-                if (isActivelyConnected()) {
-                    Log.i(TAG, "[CLIENT] Network changed; disconnecting and rediscovering")
+                if (isActivelyConnected() && lanNetworkSwitched) {
+                    Log.i(TAG, "[CLIENT] LAN changed ($lastLanNetworkId -> $networkId); disconnecting and rediscovering")
                     invalidateConnectionForReconnect("LAN network change")
                     discoveryManager.resetBrokerFound()
                 }
+                lastLanNetworkId = networkId
                 startLanDiscovery()
             }
             else -> {
                 Log.i(TAG, "[CLIENT] LAN unavailable; staying offline")
+                lastLanNetworkId = null
                 goOffline()
             }
         }
