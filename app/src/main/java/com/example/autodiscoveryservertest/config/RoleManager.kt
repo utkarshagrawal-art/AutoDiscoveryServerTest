@@ -16,6 +16,7 @@ class RoleManager(context: Context) {
         private const val PREFS_NAME = "pos_role_prefs"
         private const val KEY_DEVICE_ROLE = "device_role"
         private const val KEY_SYNC_CODE = "sync_code"
+        private const val KEY_SKIP_SYNC_CODE = "skip_sync_code"
     }
 
     private val prefs: SharedPreferences =
@@ -29,6 +30,14 @@ class RoleManager(context: Context) {
     fun setSyncCode(syncCode: String) {
         prefs.edit().putString(KEY_SYNC_CODE, syncCode.trim()).apply()
     }
+
+    /** Persists whether the device should use open discovery mode (no sync code). */
+    fun setSyncCodeSkipped(skipped: Boolean) {
+        prefs.edit().putBoolean(KEY_SKIP_SYNC_CODE, skipped).apply()
+    }
+
+    /** True when setup was done by explicitly skipping sync code. */
+    fun isSyncCodeSkipped(): Boolean = prefs.getBoolean(KEY_SKIP_SYNC_CODE, false)
 
     /** Returns the saved role, or null if no role has been selected yet. */
     fun getRole(): DeviceRole? {
@@ -48,6 +57,10 @@ class RoleManager(context: Context) {
 
     /** Clears both sync code and role (full reset to show Sync Code screen again). */
     fun clearAll() {
-        prefs.edit().remove(KEY_DEVICE_ROLE).remove(KEY_SYNC_CODE).apply()
+        prefs.edit()
+            .remove(KEY_DEVICE_ROLE)
+            .remove(KEY_SYNC_CODE)
+            .remove(KEY_SKIP_SYNC_CODE)
+            .apply()
     }
 }

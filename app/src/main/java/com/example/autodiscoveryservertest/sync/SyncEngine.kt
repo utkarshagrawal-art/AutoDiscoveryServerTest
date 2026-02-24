@@ -31,6 +31,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 
 /**
  * Central orchestrator for the POS sync system. Role-aware.
@@ -84,11 +85,17 @@ class SyncEngine(
 
     private var lastConnectedBroker: BrokerInfo? = null
     private var lastLanNetworkId: String? = null
+    private val isOpenDiscoveryMode: Boolean = syncCode.isBlank()
+    private var preferredServerServiceName: String? = null
     val serverStoredCount = relayDao.countAllFlow()
     val serverLatestMessage = relayDao.latestMessageFlow()
 
     private val _clientRequestStatus = MutableStateFlow("Idle")
     val clientRequestStatus: StateFlow<String> = _clientRequestStatus.asStateFlow()
+    private val _discoveredServers = MutableStateFlow<List<BrokerInfo>>(emptyList())
+    val discoveredServers: StateFlow<List<BrokerInfo>> = _discoveredServers.asStateFlow()
+    private val _showServerSelectionDialog = MutableStateFlow(false)
+    val showServerSelectionDialog: StateFlow<Boolean> = _showServerSelectionDialog.asStateFlow()
 
     /**
      * Client discovery is allowed only while app is active.
@@ -152,6 +159,14 @@ class SyncEngine(
             is SyncState.Connecting -> currentState.broker
             else -> lastConnectedBroker
         }
+    }
+
+    /** Called by UI when user selects one server from the discovered open-mode list. */
+    fun selectDiscoveredServer(broker: BrokerInfo) {
+        preferredServerServiceName = broker.serviceName.takeIf { it.isNotBlank() }
+        _showServerSelectionDialog.value = false
+        discoveryManager.stopDiscovery()
+        connectToServer(broker)
     }
 
     // ══════════════════════════════════════════════════════════════════════
@@ -400,20 +415,52 @@ class SyncEngine(
         delay(500)
 
         discoveryManager.startDiscovery()
+        _showServerSelectionDialog.value = false
 
         discoveryObserverJob?.cancel()
         discoveryObserverJob = scope.launch {
-            discoveryManager.brokerFound.collect { broker ->
-                if (broker != null) {
-                    // Only use the first broker we resolve; ignore later ones so we don't
-                    // flip between servers when 2+ are on the same network
-                    if (_state.value !is SyncState.Discovering) {
-                        Log.d(TAG, "Ignoring extra broker ${broker.host}:${broker.port} (already connecting/connected)")
+            if (isOpenDiscoveryMode) {
+                discoveryManager.discoveredBrokers.collect { brokers ->
+                    _discoveredServers.value = brokers
+                    if (_state.value !is SyncState.Discovering) return@collect
+
+                    val preferred = preferredServerServiceName
+                    if (!preferred.isNullOrBlank()) {
+                        _showServerSelectionDialog.value = false
+                        val preferredBroker = brokers.firstOrNull { it.serviceName == preferred }
+                        if (preferredBroker != null) {
+                            Log.i(TAG, "Preferred server rediscovered: ${preferredBroker.host}:${preferredBroker.port} (${preferredBroker.serviceName})")
+                            _showServerSelectionDialog.value = false
+                            discoveryManager.stopDiscovery()
+                            connectToServer(preferredBroker)
+                        } else {
+                            // Sticky mode: ignore all other servers and keep waiting for preferred.
+                            Log.d(TAG, "Preferred server not present yet; ignoring ${brokers.size} other discovered server(s)")
+                        }
                         return@collect
                     }
-                    Log.i(TAG, "Server discovered: ${broker.host}:${broker.port} (${broker.serviceName})")
-                    discoveryManager.stopDiscovery()
-                    connectToServer(broker)
+
+                    if (brokers.isNotEmpty()) {
+                        // Open discovery mode requires explicit user selection every time
+                        // until a preferred server is chosen.
+                        _showServerSelectionDialog.value = true
+                    } else {
+                        _showServerSelectionDialog.value = false
+                    }
+                }
+            } else {
+                discoveryManager.brokerFound.collect { broker ->
+                    if (broker != null) {
+                        // Only use the first broker we resolve; ignore later ones so we don't
+                        // flip between servers when 2+ are on the same network
+                        if (_state.value !is SyncState.Discovering) {
+                            Log.d(TAG, "Ignoring extra broker ${broker.host}:${broker.port} (already connecting/connected)")
+                            return@collect
+                        }
+                        Log.i(TAG, "Server discovered: ${broker.host}:${broker.port} (${broker.serviceName})")
+                        discoveryManager.stopDiscovery()
+                        connectToServer(broker)
+                    }
                 }
             }
         }
@@ -507,8 +554,18 @@ class SyncEngine(
             delay(300)
             discoveryManager.startDiscovery()
 
-            val broker = withTimeoutOrNull(timeoutMs) {
-                discoveryManager.brokerFound.filterNotNull().first()
+            val preferred = preferredServerServiceName
+            val broker = if (isOpenDiscoveryMode && !preferred.isNullOrBlank()) {
+                withTimeoutOrNull(timeoutMs) {
+                    discoveryManager.discoveredBrokers
+                        .map { list -> list.firstOrNull { it.serviceName == preferred } }
+                        .filterNotNull()
+                        .first()
+                }
+            } else {
+                withTimeoutOrNull(timeoutMs) {
+                    discoveryManager.brokerFound.filterNotNull().first()
+                }
             }
             discoveryManager.stopDiscovery()
 
@@ -573,6 +630,9 @@ class SyncEngine(
                 val api = SyncApiClient.create(broker)
                 currentApi = api
                 lastConnectedBroker = broker
+                if (isOpenDiscoveryMode && broker.serviceName.isNotBlank() && broker.serviceName != "manual-ip") {
+                    preferredServerServiceName = broker.serviceName
+                }
                 _state.value = SyncState.Connected(broker)
                 _clientRequestStatus.value = "Connected"
 
@@ -604,6 +664,7 @@ class SyncEngine(
         discoveryObserverJob = null
         discoveryManager.stopDiscovery()
         discoveryManager.resetBrokerFound()
+        _showServerSelectionDialog.value = false
 
         currentApi = null
         connectInProgress = false

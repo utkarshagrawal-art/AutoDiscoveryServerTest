@@ -93,7 +93,9 @@ class MainActivity : ComponentActivity() {
         setContent {
             AutoDiscoveryServerTestTheme {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-                    var showRoleScreen by remember { mutableStateOf(!app.roleManager.getSyncCode().isNullOrBlank()) }
+                    val hasSavedSyncCode = !app.roleManager.getSyncCode().isNullOrBlank()
+                    val skipSyncCode = app.roleManager.isSyncCodeSkipped()
+                    var showRoleScreen by remember { mutableStateOf(hasSavedSyncCode || skipSyncCode) }
                     var engineReady by remember { mutableStateOf(app.syncEngine != null) }
 
                     when {
@@ -101,15 +103,22 @@ class MainActivity : ComponentActivity() {
                             modifier = Modifier.padding(innerPadding),
                             onSyncCodeSubmitted = { syncCode ->
                                 app.roleManager.setSyncCode(syncCode)
+                                app.roleManager.setSyncCodeSkipped(false)
+                                showRoleScreen = true
+                            },
+                            onSkipSyncCode = {
+                                app.roleManager.setSyncCode("")
+                                app.roleManager.setSyncCodeSkipped(true)
                                 showRoleScreen = true
                             }
                         )
                         !engineReady -> RoleSelectionScreen(
                             modifier = Modifier.padding(innerPadding),
                             onRoleSelected = { role ->
-                                val syncCode = app.roleManager.getSyncCode()
-                                if (!syncCode.isNullOrBlank()) {
-                                    app.initializeSyncEngine(role, syncCode)
+                                val syncCode = app.roleManager.getSyncCode().orEmpty()
+                                val isSkipMode = app.roleManager.isSyncCodeSkipped()
+                                if (isSkipMode || syncCode.isNotBlank()) {
+                                    app.initializeSyncEngine(role, syncCode, isSkipMode)
                                     engineReady = true
                                 }
                             }
@@ -138,7 +147,8 @@ private val SYNC_CODE_VALID_PATTERN = Regex("^[a-zA-Z0-9-]{1,24}$")
 @Composable
 fun SyncCodeScreen(
     modifier: Modifier = Modifier,
-    onSyncCodeSubmitted: (String) -> Unit
+    onSyncCodeSubmitted: (String) -> Unit,
+    onSkipSyncCode: () -> Unit
 ) {
     var syncCode by remember { mutableStateOf("") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -193,6 +203,13 @@ fun SyncCodeScreen(
             modifier = Modifier.fillMaxWidth()
         ) {
             Text("Continue", fontWeight = FontWeight.Bold)
+        }
+        Spacer(modifier = Modifier.height(12.dp))
+        OutlinedButton(
+            onClick = onSkipSyncCode,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Skip Sync Code")
         }
     }
 }
@@ -298,6 +315,8 @@ fun SyncDashboard(
     val serverStoredCount by syncEngine.serverStoredCount.collectAsState(initial = 0)
     val latestServerMessage by syncEngine.serverLatestMessage.collectAsState(initial = null)
     val clientStatus by syncEngine.clientRequestStatus.collectAsState()
+    val discoveredServers by syncEngine.discoveredServers.collectAsState()
+    val showServerPicker by syncEngine.showServerSelectionDialog.collectAsState()
     var simpleValue by remember { mutableStateOf("") }
     var isSending by remember { mutableStateOf(false) }
     var showServerDisconnectedDialog by remember { mutableStateOf(false) }
@@ -355,7 +374,7 @@ fun SyncDashboard(
         if (syncEngine.deviceRole == DeviceRole.CLIENT && syncState is SyncState.Discovering) {
             delay(15_000)
             val stillDiscovering = syncEngine.state.value is SyncState.Discovering
-            if (stillDiscovering && !isRediscovering && !showServerDisconnectedDialog && !showManualIpDialog) {
+            if (stillDiscovering && !showServerPicker && !isRediscovering && !showServerDisconnectedDialog && !showManualIpDialog) {
                 startRediscovery()
             }
         }
@@ -497,6 +516,41 @@ fun SyncDashboard(
                     )
                 }
             }
+        }
+
+        if (showServerPicker && discoveredServers.isNotEmpty()) {
+            AlertDialog(
+                onDismissRequest = { },
+                title = { Text("Select Server") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Select one server to connect.")
+                        discoveredServers.forEach { broker ->
+                            OutlinedButton(
+                                onClick = { syncEngine.selectDiscoveredServer(broker) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalAlignment = Alignment.Start
+                                ) {
+                                    Text(
+                                        text = broker.serverDeviceName?.takeIf { it.isNotBlank() } ?: broker.serviceName,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "${broker.host}:${broker.port}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {}
+            )
         }
 
         if (showServerDisconnectedDialog) {

@@ -35,7 +35,9 @@ class MdnsDiscoveryManager(
 
     companion object {
         private const val TAG = "MdnsDiscovery"
-        private const val POS_SERVICE_PREFIX = "pos-broker"
+        private const val SECURE_SERVICE_PREFIX = "pos-broker"
+        private const val OPEN_SERVICE_PREFIX = "pos-open-server"
+        private const val OPEN_SERVICE_TYPE = "_possync_open._tcp."
 
         /** Builds DNS-SD service type from a one-way hash of the sync code so it is not broadcast. */
         fun serviceTypeForSyncCode(syncCode: String): String {
@@ -46,7 +48,11 @@ class MdnsDiscoveryManager(
         }
     }
 
-    private val serviceType: String = serviceTypeForSyncCode(syncCode)
+    private val isOpenDiscoveryMode: Boolean = syncCode.isBlank()
+    private val serviceType: String =
+        if (isOpenDiscoveryMode) OPEN_SERVICE_TYPE else serviceTypeForSyncCode(syncCode)
+    private val servicePrefix: String =
+        if (isOpenDiscoveryMode) OPEN_SERVICE_PREFIX else SECURE_SERVICE_PREFIX
 
     private val nsdManager: NsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
 
@@ -55,6 +61,8 @@ class MdnsDiscoveryManager(
 
     private val _brokerFound = MutableStateFlow<BrokerInfo?>(null)
     val brokerFound: StateFlow<BrokerInfo?> = _brokerFound.asStateFlow()
+    private val _discoveredBrokers = MutableStateFlow<List<BrokerInfo>>(emptyList())
+    val discoveredBrokers: StateFlow<List<BrokerInfo>> = _discoveredBrokers.asStateFlow()
 
     private val _isDiscovering = MutableStateFlow(false)
     val isDiscovering: StateFlow<Boolean> = _isDiscovering.asStateFlow()
@@ -84,6 +92,7 @@ class MdnsDiscoveryManager(
 
         // Reset the cached broker so collectors wait for a fresh discovery
         _brokerFound.value = null
+        _discoveredBrokers.value = emptyList()
 
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(serviceType: String) {
@@ -93,7 +102,7 @@ class MdnsDiscoveryManager(
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                 Log.d(TAG, "Service found: ${serviceInfo.serviceName} (${serviceInfo.serviceType})")
-                if (serviceInfo.serviceName.startsWith(POS_SERVICE_PREFIX)) {
+                if (serviceInfo.serviceName.startsWith(servicePrefix)) {
                     resolveService(serviceInfo)
                 }
             }
@@ -104,6 +113,8 @@ class MdnsDiscoveryManager(
                 if (current != null && current.serviceName == serviceInfo.serviceName) {
                     _brokerFound.value = null
                 }
+                _discoveredBrokers.value =
+                    _discoveredBrokers.value.filterNot { it.serviceName == serviceInfo.serviceName }
             }
 
             override fun onDiscoveryStopped(serviceType: String) {
@@ -152,6 +163,7 @@ class MdnsDiscoveryManager(
     /** Resets the discovered broker to null so a fresh discovery cycle is required. */
     fun resetBrokerFound() {
         _brokerFound.value = null
+        _discoveredBrokers.value = emptyList()
     }
 
     private fun resolveService(serviceInfo: NsdServiceInfo) {
@@ -180,6 +192,14 @@ class MdnsDiscoveryManager(
                     useTls = isTls
                 )
                 _brokerFound.value = brokerInfo
+                val mutable = _discoveredBrokers.value.toMutableList()
+                val existingIndex = mutable.indexOfFirst { it.serviceName == brokerInfo.serviceName }
+                if (existingIndex >= 0) {
+                    mutable[existingIndex] = brokerInfo
+                } else {
+                    mutable.add(brokerInfo)
+                }
+                _discoveredBrokers.value = mutable
             }
         })
     }
@@ -208,7 +228,7 @@ class MdnsDiscoveryManager(
 
         // Unique name per device so 2+ servers on same network both advertise without conflict
         val suffix = deviceId?.take(12)?.replace(Regex("[^a-zA-Z0-9-]"), "") ?: "main"
-        val serviceName = "$POS_SERVICE_PREFIX-$storeName-$suffix"
+        val serviceName = "$servicePrefix-$storeName-$suffix"
 
         val serviceInfo = NsdServiceInfo().apply {
             this.serviceName = serviceName

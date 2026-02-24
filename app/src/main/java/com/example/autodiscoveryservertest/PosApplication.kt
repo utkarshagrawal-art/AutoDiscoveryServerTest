@@ -45,11 +45,12 @@ class PosApplication : Application() {
 
         roleManager = RoleManager(this)
 
-        // If sync code and role were already set, initialize immediately
+        // If role was already set (with sync code or skip mode), initialize immediately.
         val savedSyncCode = roleManager.getSyncCode()
         val savedRole = roleManager.getRole()
-        if (!savedSyncCode.isNullOrBlank() && savedRole != null) {
-            initializeSyncEngine(savedRole, savedSyncCode)
+        val skipSyncCode = roleManager.isSyncCodeSkipped()
+        if (savedRole != null && (skipSyncCode || !savedSyncCode.isNullOrBlank())) {
+            initializeSyncEngine(savedRole, savedSyncCode.orEmpty(), skipSyncCode)
         } else {
             Log.i(TAG, "No sync code or role set — waiting for user input")
         }
@@ -61,7 +62,7 @@ class PosApplication : Application() {
      * Foreground service is enabled only for SERVER role.
      * Only devices with the same sync code discover each other (service type _possync_{hash}._tcp).
      */
-    fun initializeSyncEngine(role: DeviceRole, syncCode: String) {
+    fun initializeSyncEngine(role: DeviceRole, syncCode: String, skipSyncCode: Boolean = false) {
         if (syncEngine != null) {
             Log.w(TAG, "SyncEngine already initialized")
             return
@@ -69,6 +70,7 @@ class PosApplication : Application() {
 
         roleManager.setRole(role)
         roleManager.setSyncCode(syncCode)
+        roleManager.setSyncCodeSkipped(skipSyncCode)
 
         val keyStoreManager = KeyStoreManager(this)
         val deviceId = keyStoreManager.getDeviceId()
@@ -91,7 +93,10 @@ class PosApplication : Application() {
             SyncForegroundService.stop(this)
         }
 
-        Log.i(TAG, "POS Application started (role=$role, syncCode=$syncCode, device=$deviceId, name=$deviceName, store=$STORE_ID)")
+        Log.i(
+            TAG,
+            "POS Application started (role=$role, skipSyncCode=$skipSyncCode, syncCode=$syncCode, device=$deviceId, name=$deviceName, store=$STORE_ID)"
+        )
     }
 
     /**
