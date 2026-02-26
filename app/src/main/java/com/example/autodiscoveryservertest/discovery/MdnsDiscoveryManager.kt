@@ -38,6 +38,10 @@ class MdnsDiscoveryManager(
         private const val SECURE_SERVICE_PREFIX = "pos-broker"
         private const val OPEN_SERVICE_PREFIX = "pos-open-server"
         private const val OPEN_SERVICE_TYPE = "_possync_open._tcp."
+        /** Node Bonjour: type 'http' → _http._tcp.; name PetPooja-${hostname}; txt app: 'petpooja' */
+        private const val PETPOOJA_HTTP_SERVICE_TYPE = "_http._tcp."
+        private const val PETPOOJA_NAME_PREFIX = "PetPooja-"
+        private const val PETPOOJA_TXT_APP = "petpooja"
 
         /** Builds DNS-SD service type from a one-way hash of the sync code so it is not broadcast. */
         fun serviceTypeForSyncCode(syncCode: String): String {
@@ -49,8 +53,9 @@ class MdnsDiscoveryManager(
     }
 
     private val isOpenDiscoveryMode: Boolean = syncCode.isBlank()
+    /** In open mode we discover Node PetPooja servers (_http._tcp.); otherwise hashed _possync_ type. */
     private val serviceType: String =
-        if (isOpenDiscoveryMode) OPEN_SERVICE_TYPE else serviceTypeForSyncCode(syncCode)
+        if (isOpenDiscoveryMode) PETPOOJA_HTTP_SERVICE_TYPE else serviceTypeForSyncCode(syncCode)
     private val servicePrefix: String =
         if (isOpenDiscoveryMode) OPEN_SERVICE_PREFIX else SECURE_SERVICE_PREFIX
 
@@ -102,9 +107,12 @@ class MdnsDiscoveryManager(
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                 Log.d(TAG, "Service found: ${serviceInfo.serviceName} (${serviceInfo.serviceType})")
-                if (serviceInfo.serviceName.startsWith(servicePrefix)) {
-                    resolveService(serviceInfo)
+                val accept = if (isOpenDiscoveryMode) {
+                    serviceInfo.serviceName.startsWith(PETPOOJA_NAME_PREFIX, ignoreCase = true)
+                } else {
+                    serviceInfo.serviceName.startsWith(servicePrefix)
                 }
+                if (accept) resolveService(serviceInfo)
             }
 
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
@@ -181,13 +189,23 @@ class MdnsDiscoveryManager(
                     } catch (_: Exception) { null }
                 Log.i(TAG, "Broker resolved: $host:$port (${info.serviceName}), deviceName=$serverDeviceName")
 
+                if (isOpenDiscoveryMode) {
+                    val name = info.serviceName
+                    if (!name.startsWith(PETPOOJA_NAME_PREFIX, ignoreCase = true)) return
+                    val appTxt = try {
+                        info.attributes?.get("app")?.let { String(it, Charsets.UTF_8).lowercase() }
+                    } catch (_: Exception) { null }
+                    if (appTxt != null && appTxt != PETPOOJA_TXT_APP) return
+                }
+
                 val isTls = port == 8883
+                val displayName = serverDeviceName ?: info.serviceName
 
                 val brokerInfo = BrokerInfo(
                     host = host,
                     port = port,
                     serviceName = info.serviceName,
-                    serverDeviceName = serverDeviceName,
+                    serverDeviceName = displayName,
                     isLocal = true,
                     useTls = isTls
                 )
