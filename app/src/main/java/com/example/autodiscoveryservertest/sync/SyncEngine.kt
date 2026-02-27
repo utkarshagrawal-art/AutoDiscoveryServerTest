@@ -201,6 +201,7 @@ class SyncEngine(
             val localBroker = BrokerInfo(
                 host = "127.0.0.1",
                 port = port,
+                ipv4 = "127.0.0.1",
                 serviceName = "local-http-server",
                 isLocal = true,
                 useTls = false
@@ -591,6 +592,7 @@ class SyncEngine(
             val broker = BrokerInfo(
                 host = ip.trim(),
                 port = port,
+                ipv4 = ip.trim(),
                 serviceName = "manual-ip",
                 isLocal = true,
                 useTls = false

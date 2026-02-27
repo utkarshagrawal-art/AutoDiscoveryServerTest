@@ -3,7 +3,9 @@ package com.example.autodiscoveryservertest.discovery
 /**
  * Describes a discovered (or configured) sync server endpoint (HTTP API).
  *
- * @property host      IP address or hostname of the server.
+ * @property host      Primary IP address or hostname of the server (used for connections).
+ * @property ipv4      Resolved IPv4 address when available (API 34+).
+ * @property ipv6      Resolved IPv6 address when available (API 34+).
  * @property port      HTTP port (e.g. 8080 for Ktor).
  * @property serviceName  mDNS service instance name (e.g. "pos-broker-store42").
  * @property serverDeviceName  Server device name from mDNS TXT (when discovered via NSD).
@@ -15,6 +17,8 @@ package com.example.autodiscoveryservertest.discovery
 data class BrokerInfo(
     val host: String,
     val port: Int,
+    val ipv4: String? = null,
+    val ipv6: String? = null,
     val serviceName: String = "",
     val serverDeviceName: String? = null,
     val isLocal: Boolean = true,

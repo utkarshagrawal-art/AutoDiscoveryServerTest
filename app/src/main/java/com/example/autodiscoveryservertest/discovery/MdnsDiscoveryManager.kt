@@ -5,7 +5,11 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.util.Log
+import androidx.annotation.RequiresExtension
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.security.MessageDigest
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -39,9 +43,14 @@ class MdnsDiscoveryManager(
         private const val OPEN_SERVICE_PREFIX = "pos-open-server"
         private const val OPEN_SERVICE_TYPE = "_possync_open._tcp."
         /** Node Bonjour: type 'http' → _http._tcp.; name PetPooja-${hostname}; txt app: 'petpooja' */
-        private const val PETPOOJA_HTTP_SERVICE_TYPE = "_http._tcp."
+//        private const val PETPOOJA_HTTP_SERVICE_TYPE = "_petpooja._tcp."
         private const val PETPOOJA_NAME_PREFIX = "PetPooja-"
-        private const val PETPOOJA_TXT_APP = "petpooja"
+//        private const val PETPOOJA_TXT_APP = "petpooja"
+
+
+        private const val PETPOOJA_HTTP_SERVICE_TYPE = "_petpooja._tcp."
+        private const val PETPOOJA_TXT_APP = "petpooja poss"
+
 
         /** Builds DNS-SD service type from a one-way hash of the sync code so it is not broadcast. */
         fun serviceTypeForSyncCode(syncCode: String): String {
@@ -63,6 +72,9 @@ class MdnsDiscoveryManager(
 
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
+
+    // Track callbacks registered via registerServiceInfoCallback (API 34+)
+    private val activeServiceInfoCallbacks = mutableListOf<NsdManager.ServiceInfoCallback>()
 
     private val _brokerFound = MutableStateFlow<BrokerInfo?>(null)
     val brokerFound: StateFlow<BrokerInfo?> = _brokerFound.asStateFlow()
@@ -165,6 +177,21 @@ class MdnsDiscoveryManager(
             }
             discoveryListener = null
         }
+
+        // Clean up any active ServiceInfoCallbacks on API 34+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val iterator = activeServiceInfoCallbacks.iterator()
+            while (iterator.hasNext()) {
+                val callback = iterator.next()
+                try {
+                    nsdManager.unregisterServiceInfoCallback(callback)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error unregistering ServiceInfoCallback", e)
+                } finally {
+                    iterator.remove()
+                }
+            }
+        }
         _isDiscovering.value = false
     }
 
@@ -174,52 +201,110 @@ class MdnsDiscoveryManager(
         _discoveredBrokers.value = emptyList()
     }
 
-    private fun resolveService(serviceInfo: NsdServiceInfo) {
-        nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
-            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
-                Log.e(TAG, "Resolve failed for ${info.serviceName}: error=$errorCode")
-            }
+    @RequiresExtension(extension = Build.VERSION_CODES.TIRAMISU, version = 7)
+    private fun handleResolvedService(info: NsdServiceInfo) {
+        val allHosts: List<InetAddress> = info.hostAddresses.orEmpty()
+        val (host: String?, ipv4Text: String?, ipv6Text: String?) =
+                // API 34+: we may have multiple IPv4 / IPv6 addresses; expose both.
 
-            override fun onServiceResolved(info: NsdServiceInfo) {
-                val host = info.host?.hostAddress ?: return
-                val port = info.port
-                val serverDeviceName =
-                    try {
-                        info.attributes?.get("device_name")?.let { String(it, Charsets.UTF_8) }
-                    } catch (_: Exception) { null }
-                Log.i(TAG, "Broker resolved: $host:$port (${info.serviceName}), deviceName=$serverDeviceName")
-
-                if (isOpenDiscoveryMode) {
-                    val name = info.serviceName
-                    if (!name.startsWith(PETPOOJA_NAME_PREFIX, ignoreCase = true)) return
-                    val appTxt = try {
-                        info.attributes?.get("app")?.let { String(it, Charsets.UTF_8).lowercase() }
-                    } catch (_: Exception) { null }
-                    if (appTxt != null && appTxt != PETPOOJA_TXT_APP) return
-                }
-
-                val isTls = port == 8883
-                val displayName = serverDeviceName ?: info.serviceName
-
-                val brokerInfo = BrokerInfo(
-                    host = host,
-                    port = port,
-                    serviceName = info.serviceName,
-                    serverDeviceName = displayName,
-                    isLocal = true,
-                    useTls = isTls
-                )
-                _brokerFound.value = brokerInfo
-                val mutable = _discoveredBrokers.value.toMutableList()
-                val existingIndex = mutable.indexOfFirst { it.serviceName == brokerInfo.serviceName }
-                if (existingIndex >= 0) {
-                    mutable[existingIndex] = brokerInfo
+                if (allHosts.isEmpty()) {
+                    Triple(null, null, null)
                 } else {
-                    mutable.add(brokerInfo)
+                    val ipv4Hosts = allHosts.filter { it !is Inet6Address }.map { it.hostAddress }
+                    val ipv6Hosts = allHosts.filterIsInstance<Inet6Address>().map { it.hostAddress }
+
+                    Log.i(
+                        TAG,
+                        "Resolved addresses for ${info.serviceName}: " +
+                            "IPv4=${ipv4Hosts.joinToString()} IPv6=${ipv6Hosts.joinToString()}"
+                    )
+
+                    // For connection we still need a single address; prefer IPv4, otherwise first IPv6.
+                    val primary = (ipv4Hosts.firstOrNull() ?: ipv6Hosts.firstOrNull())
+                    Triple(primary, ipv4Hosts.firstOrNull(), ipv6Hosts.firstOrNull())
                 }
-                _discoveredBrokers.value = mutable
+        val port = info.port
+        val serverDeviceName =
+            try {
+                info.attributes?.get("device_name")?.let { String(it, Charsets.UTF_8) }
+            } catch (_: Exception) { null }
+        Log.i(TAG, "Broker resolved: $host:$port (${info.serviceName}), deviceName=$serverDeviceName")
+
+        if (isOpenDiscoveryMode) {
+            val name = info.serviceName
+            if (!name.startsWith(PETPOOJA_NAME_PREFIX, ignoreCase = true)) return
+            val appTxt = try {
+                info.attributes?.get("app")?.let { String(it, Charsets.UTF_8).lowercase() }
+            } catch (_: Exception) { null }
+            if (appTxt != null && appTxt != PETPOOJA_TXT_APP) return
+        }
+
+        val isTls = port == 8883
+        val displayName = serverDeviceName ?: info.serviceName
+
+        val brokerInfo = BrokerInfo(
+            host = host?:"",
+            port = port,
+            ipv4 = ipv4Text,
+            ipv6 = ipv6Text,
+            serviceName = info.serviceName,
+            serverDeviceName = displayName,
+            isLocal = true,
+            useTls = isTls
+        )
+        _brokerFound.value = brokerInfo
+        val mutable = _discoveredBrokers.value.toMutableList()
+        val existingIndex = mutable.indexOfFirst { it.serviceName == brokerInfo.serviceName }
+        if (existingIndex >= 0) {
+            mutable[existingIndex] = brokerInfo
+        } else {
+            mutable.add(brokerInfo)
+        }
+        _discoveredBrokers.value = mutable
+    }
+
+    private fun resolveService(serviceInfo: NsdServiceInfo) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val executor = ContextCompat.getMainExecutor(context)
+            val callback = object : NsdManager.ServiceInfoCallback {
+                @RequiresExtension(extension = Build.VERSION_CODES.TIRAMISU, version = 7)
+                override fun onServiceUpdated(info: NsdServiceInfo) {
+                    handleResolvedService(info)
+                }
+
+                override fun onServiceLost() {
+                    Log.w(TAG, "Service lost while resolving: ${serviceInfo.serviceName}")
+                }
+
+                override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                    Log.e(TAG, "ServiceInfoCallback registration failed for ${serviceInfo.serviceName}: error=$errorCode")
+                }
+
+                override fun onServiceInfoCallbackUnregistered() {
+                    Log.d(TAG, "ServiceInfoCallback unregistered for ${serviceInfo.serviceName}")
+                }
             }
-        })
+
+            activeServiceInfoCallbacks += callback
+            try {
+                nsdManager.registerServiceInfoCallback(serviceInfo, executor, callback)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to register ServiceInfoCallback for ${serviceInfo.serviceName}", e)
+                activeServiceInfoCallbacks.remove(callback)
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                    Log.e(TAG, "Resolve failed for ${info.serviceName}: error=$errorCode")
+                }
+
+                @RequiresExtension(extension = Build.VERSION_CODES.TIRAMISU, version = 7)
+                override fun onServiceResolved(info: NsdServiceInfo) {
+                    handleResolvedService(info)
+                }
+            })
+        }
     }
 
     // ── Service Registration (Server side / embedded broker) ────────────

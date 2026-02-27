@@ -532,7 +532,8 @@ fun SyncDashboard(
                             ) {
                                 Column(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalAlignment = Alignment.Start
+                                    horizontalAlignment = Alignment.Start,
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
                                 ) {
                                     Text(
                                         text = broker.serverDeviceName?.takeIf { it.isNotBlank() } ?: broker.serviceName,
@@ -544,6 +545,23 @@ fun SyncDashboard(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         fontFamily = FontFamily.Monospace
                                     )
+                                    // Show both IPv4 and IPv6 when available
+                                    if (broker.ipv4 != null && broker.ipv4 != broker.host) {
+                                        Text(
+                                            text = "IPv4: ${broker.ipv4}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
+                                    if (broker.ipv6 != null && broker.ipv6 != broker.host) {
+                                        Text(
+                                            text = "IPv6: ${broker.ipv6}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -737,6 +755,12 @@ fun BrokerInfoCard(broker: BrokerInfo) {
                 InfoRow("Server device", broker.serverDeviceName!!)
             }
             InfoRow("Host", broker.host)
+            if (broker.ipv4 != null && broker.ipv4 != broker.host) {
+                InfoRow("IPv4", broker.ipv4)
+            }
+            if (broker.ipv6 != null && broker.ipv6 != broker.host) {
+                InfoRow("IPv6", broker.ipv6)
+            }
             InfoRow("Port", broker.port.toString())
             if (broker.serviceName.isNotEmpty()) {
                 InfoRow("Service", broker.serviceName)
